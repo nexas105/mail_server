@@ -15,6 +15,7 @@
 // (preflightDraft + sendDraft), damit für Antworten dieselben Regeln gelten
 // wie für alles andere.
 import { getAccount, getMessage, createDraft } from './db.js';
+import { QUOTE_CLASS } from './signature.js';
 
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 
@@ -123,10 +124,12 @@ export function quoteBlock(message) {
   if (!original) return '';
   const when = message.date ? new Date(message.date).toLocaleString('de-DE') : '';
   const who = esc(message.from_name || message.from_email || 'unbekannt');
-  return '<hr>'
+  // Hülle mit Klasse: daran erkennt signature.js, wo die Signatur hingehört
+  // (über das Zitat, nicht darunter).
+  return `<div class="${QUOTE_CLASS}"><hr>`
     + `<p style="color:#777;font-size:13px">Am ${esc(when)} schrieb ${who}:</p>`
     + '<blockquote style="margin:12px 0;padding:8px 14px;border-left:2px solid #ccc;color:#555;white-space:pre-wrap">'
-    + `${esc(original.slice(0, 4000))}</blockquote>`;
+    + `${esc(original.slice(0, 4000))}</blockquote></div>`;
 }
 
 /**
@@ -139,6 +142,7 @@ export function quoteBlock(message) {
  */
 export function createReplyDraft(messageId, {
   html = null, text = null, subject = null, quote = true, replyAll = false, cc: extraCc = [],
+  signature_mode, signature_html,
 } = {}) {
   const message = getMessage(messageId);
   if (!message) throw new Error('Nachricht nicht gefunden');
@@ -177,6 +181,8 @@ export function createReplyDraft(messageId, {
       ...to.map(a => ({ email: a.email, name: a.name, kind: 'to' })),
       ...cc.map(a => ({ email: a.email, name: a.name, kind: 'cc' })),
     ],
+    ...(signature_mode !== undefined ? { signature_mode } : {}),
+    ...(signature_html !== undefined ? { signature_html } : {}),
     reply_message_id: message.id,
     in_reply_to: parentId,
     refs: chain.length ? chain.join(' ') : null,

@@ -46,6 +46,7 @@ Inhalt:
 - **Kontext für die KI**: Notizen, Fakten und Schreibstil je Kontakt, Vermeiden-Regeln und Kontext-Anforderungen, über MCP abfragbar
 - **GitHub**: Repositories mit Kontakten verknüpfen; Commits, Issues und Dateien per MCP lesen (Token verschlüsselt gespeichert)
 - **SMTP-Accounts** verwalten, Passwörter AES-256-GCM-verschlüsselt; Standard-Header und -Footer pro Account
+- **Signatur je Postfach**: fest am Konto (WYSIWYG, Platzhalter `{{from_name}}`, `{{from_email}}`, `{{reply_to}}`, `{{account_name}}`, Live-Vorschau als Mail und Text), getrennt schaltbar für neue Mails und Antworten. Hängt automatisch an jeden Entwurf des Kontos (unter den Text, bei Antworten über das Zitat, im Text-Teil nach `-- `); im Entwurf abschaltbar oder durch eine eigene ersetzbar. MCP: `get_signature`, `set_signature`, `preview_signature`, `signature` an `create_draft`/`update_draft`/`reply_to_message`
 - **Batch-Versand**: pro Empfänger eine eigene, personalisierte Mail oder eine gemeinsame Mail; To / Cc / Bcc, Reply-To
 - **Live-Fortschritt** beim Senden (Server-Sent Events), Fehlgeschlagene gezielt erneut senden, Versand-Protokoll
 - **Zustellung nachverfolgen**: Bounces (RFC 3464) automatisch zuordnen, Öffnungen optional per Zählpixel

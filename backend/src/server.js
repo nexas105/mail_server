@@ -17,7 +17,7 @@ import * as db from './db.js';
 import { PIXEL_GIF, PIXEL_PATH, trackingBaseUrl, trackingReachable, opensEnabledGlobally } from './tracking.js';
 import * as auth from './auth.js';
 import { installAuth, requireAdmin } from './auth-http.js';
-import { sendDraft, sendTestMail, renderPreview, verifyAccount, preflightDraft } from './mailer.js';
+import { sendDraft, sendTestMail, renderPreview, verifyAccount, preflightDraft, renderSignaturePreview } from './mailer.js';
 import { fetchContacts } from './carddav.js';
 import { parseVcf, contactsToVcf } from './vcard.js';
 import { fetchInbox, verifyImap, listMailboxes } from './imap.js';
@@ -528,6 +528,17 @@ app.put('/api/accounts/:id', requireAdmin, wrap((req, res) => {
   const a = db.updateAccount(+req.params.id, req.body);
   if (!a) return res.status(404).json({ error: 'not found' });
   res.json(a);
+}));
+// Signatur-Vorschau ohne Speichern (Konten-Seite, live beim Tippen).
+app.post('/api/accounts/:id/signature/preview', wrap((req, res) => {
+  const a = db.getAccount(+req.params.id);
+  if (!a) return res.status(404).json({ error: 'not found' });
+  const html = req.body?.html ?? a.signature_html ?? '';
+  // Ungespeicherte Absenderdaten aus dem Formular gleich mit anwenden.
+  const form = req.body?.account || {};
+  const draftAccount = { ...a };
+  for (const k of ['name', 'from_name', 'from_email', 'reply_to']) if (typeof form[k] === 'string') draftAccount[k] = form[k];
+  res.json(renderSignaturePreview(draftAccount, String(html), { brandId: req.body?.brand_id ? +req.body.brand_id : undefined }));
 }));
 app.delete('/api/accounts/:id', requireAdmin, wrap((req, res) => res.json({ ok: db.deleteAccount(+req.params.id) })));
 app.post('/api/accounts/:id/duplicate', requireAdmin, wrap((req, res) => {

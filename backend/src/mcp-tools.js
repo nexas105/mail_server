@@ -3,7 +3,7 @@ import { z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as db from './db.js';
-import { sendDraft, renderPreview, verifyAccount, sendTestMail, preflightDraft } from './mailer.js';
+import { sendDraft, renderPreview, verifyAccount, sendTestMail, preflightDraft, renderSignaturePreview } from './mailer.js';
 import { fetchContacts } from './carddav.js';
 import { fetchInbox, verifyImap, listMailboxes, createMailbox, moveMessages, fetchMessageAttachments } from './imap.js';
 import { createReplyDraft } from './reply.js';
@@ -48,7 +48,8 @@ function buildInstructions(selected) {
   if (has('mail') || has('whatsapp')) lines.push('Vor dem Verfassen einer Nachricht an eine Person: get_writing_briefing (Kontext, Stil, fehlende Angaben).');
   if (has('mail')) {
     lines.push('Mail: create_draft/reply_to_message legen nur Entwürfe an, der Nutzer sendet in der UI. '
-      + 'html ist nur der Inhalt – Header, Footer und Marke hängt der Server an (Standard oder header_template_id/footer_template_id/brand_id). '
+      + 'html ist nur der Inhalt – Header, Footer, Signatur des Postfachs und Marke hängt der Server an (Standard oder header_template_id/footer_template_id/signature/brand_id). '
+      + 'Keine Grußformel mit Name/Kontaktdaten selbst schreiben, wenn das Postfach eine Signatur hat (get_signature). '
       + 'send_draft nur auf ausdrücklichen Wunsch. Mails finden: search_messages (gefiltert) statt list_inbox; '
       + 'get_message liefert standardmäßig nur Text (format="html" für HTML). '
       + 'Antworten: erst get_thread (Verlauf), dann reply_to_message – das legt einen Entwurf im Gesprächsfaden an.');
@@ -178,11 +179,13 @@ function bausteine(draft) {
     if (!bv.brand_color || bv.brand_color !== vars.brand_color) return false;
     return Object.entries(bv).filter(([k]) => k.startsWith('brand_')).every(([k, v]) => vars[k] === v);
   }) || null;
+  const sig = db.draftSignature(draft);
   return {
     header: t(draft.header_template_id),
     footer: t(draft.footer_template_id),
+    signature: sig.source ? (sig.source === 'account' ? 'vom Postfach' : 'eigene') : 'ohne',
     brand: brand ? { id: brand.id, name: brand.name } : (vars.brand_color ? { name: '(eigene Farben)' } : null),
-    hinweis: 'html enthält nur den Inhalt – Header, Footer und Marke setzt der Server drumherum. Nicht selbst ins HTML schreiben.',
+    hinweis: 'html enthält nur den Inhalt – Header, Footer, Signatur und Marke setzt der Server drumherum. Nicht selbst ins HTML schreiben.',
   };
 }
 
@@ -202,6 +205,20 @@ function withBrandVars(vars, brandId) {
   return { ...db.brandVars(brand), ...(vars || {}) };
 }
 
+const signatureShape = {
+  signature: z.enum(['auto', 'none', 'custom']).optional()
+    .describe('Signatur: auto (Standard) = die des Postfachs, none = ohne, custom = signature_html'),
+  signature_html: z.string().optional().describe('Eigene Signatur für diesen Entwurf (nur mit signature="custom")'),
+};
+/** MCP-Felder signature/signature_html → Spalten am Entwurf. */
+function signatureFields({ signature, signature_html }) {
+  const out = {};
+  if (signature !== undefined) out.signature_mode = signature;
+  else if (signature_html !== undefined) out.signature_mode = 'custom';
+  if (signature_html !== undefined) out.signature_html = signature_html;
+  return out;
+}
+
 const headerFooterShape = {
   header_template_id: z.number().int().nullable().optional()
     .describe('Header-Vorlage (kind=header). Weglassen = Standard des Absenders, null = ohne Header'),
@@ -209,6 +226,7 @@ const headerFooterShape = {
     .describe('Footer-Vorlage (kind=footer). Weglassen = Standard des Absenders, null = ohne Footer'),
   brand_id: z.number().int().nullable().optional()
     .describe('Marke (Farben, Logo, Firmendaten) aus list_brands. Weglassen = Standardmarke, null = keine'),
+  ...signatureShape,
 };
 
 const recipientSchema = z.object({
@@ -292,7 +310,83 @@ tool(
   'list_smtp_accounts',
   'Liste der konfigurierten SMTP-Accounts (Absender). Nutze eine id als account_id beim Entwurf.',
   {},
-  async () => ok(db.listAccounts()),
+  // Signatur-HTML nicht in die Liste – das kostet nur Kontext; get_signature liefert es.
+  async () => ok(db.listAccounts().map(({ signature_html, ...a }) => a)),
+);
+
+// ---- Signaturen je Postfach ------------------------------------------------
+const SIGNATURE_HINT = 'Platzhalter: {{from_name}}, {{from_email}}, {{reply_to}}, {{account_name}} (vom Postfach) '
+  + 'sowie Marken-Variablen ({{brand_color}}, {{firma}} …). Bilder aus der Medien-Bibliothek '
+  + '(/api/assets/<id>/file) werden beim Versand eingebettet.';
+
+tool(
+  'get_signature',
+  'Signatur eines Postfachs (SMTP-Account): HTML, ob sie bei neuen Mails bzw. Antworten automatisch angehängt wird, '
+  + 'und eine gerenderte Vorschau (HTML + Text). Die Signatur hängt der Server an jeden Entwurf dieses Postfachs – nicht selbst ins HTML schreiben.',
+  {
+    account_id: z.number().int().describe('id aus list_smtp_accounts'),
+    brand_id: z.number().int().optional().describe('Vorschau mit dieser Marke (sonst Standardmarke)'),
+  },
+  async ({ account_id, brand_id }) => {
+    const a = db.getAccount(account_id);
+    if (!a) throw new Error('Account nicht gefunden');
+    return ok({
+      account_id: a.id, account: a.name, from: a.from_email,
+      html: a.signature_html || '',
+      on_new: a.signature_new !== 0, on_reply: a.signature_reply !== 0,
+      preview: a.signature_html ? renderSignaturePreview(a, a.signature_html, { brandId: brand_id }) : null,
+      hinweis: SIGNATURE_HINT,
+    });
+  },
+);
+
+tool(
+  'preview_signature',
+  'Rendert eine Signatur zur Probe, OHNE zu speichern: HTML wie beim Empfänger (in Beispiel-Mail), Text-Fassung, offene Platzhalter. '
+  + 'Ohne html wird die gespeicherte Signatur des Postfachs gezeigt.',
+  {
+    account_id: z.number().int(),
+    html: z.string().optional().describe('Signatur-HTML zum Ausprobieren'),
+    brand_id: z.number().int().optional().describe('Vorschau mit dieser Marke (sonst Standardmarke)'),
+  },
+  async ({ account_id, html, brand_id }) => {
+    const a = db.getAccount(account_id);
+    if (!a) throw new Error('Account nicht gefunden');
+    const sig = html ?? a.signature_html ?? '';
+    if (!sig.trim()) return ok({ empty: true, hint: 'Postfach hat keine Signatur – set_signature anlegen.' });
+    return ok(renderSignaturePreview(a, sig, { brandId: brand_id }));
+  },
+);
+
+tool(
+  'set_signature',
+  'Setzt die feste Signatur eines Postfachs. Sie wird danach automatisch an alle Entwürfe dieses Absenders gehängt '
+  + '(auch an offene, in Vorschau, Test und Versand) – unter den Text, bei Antworten über das Zitat. '
+  + 'html="" entfernt sie. on_new / on_reply steuern, ob sie bei neuen Mails bzw. Antworten kommt. '
+  + 'Gibt die gerenderte Vorschau zurück. ' + SIGNATURE_HINT,
+  {
+    account_id: z.number().int(),
+    html: z.string().optional().describe('Signatur als HTML (kurz halten, Inline-Styles). Leer = entfernen'),
+    on_new: z.boolean().optional().describe('Bei neuen Mails anhängen (Standard true)'),
+    on_reply: z.boolean().optional().describe('Bei Antworten anhängen (Standard true)'),
+  },
+  async ({ account_id, html, on_new, on_reply }) => {
+    if (html === undefined && on_new === undefined && on_reply === undefined) {
+      throw new Error('Nichts zu ändern – html, on_new oder on_reply angeben');
+    }
+    const patch = {};
+    if (html !== undefined) patch.signature_html = html;
+    if (on_new !== undefined) patch.signature_new = on_new;
+    if (on_reply !== undefined) patch.signature_reply = on_reply;
+    const a = db.updateAccount(account_id, patch);
+    if (!a) throw new Error('Account nicht gefunden');
+    const full = db.getAccount(account_id);
+    return ok({
+      account_id, saved: true, has_signature: a.has_signature,
+      on_new: full.signature_new !== 0, on_reply: full.signature_reply !== 0,
+      preview: full.signature_html ? renderSignaturePreview(full, full.signature_html) : null,
+    });
+  },
 );
 
 tool(
@@ -315,8 +409,8 @@ tool(
     attachments: z.array(attachmentSchema).optional().default([])
       .describe('Datei-Anhänge, z.B. [{"path":"~/Downloads/Bewerbung.pdf"}] – zusammen max. 20 MB'),
   },
-  async ({ attachments = [], brand_id, vars, ...a }) => {
-    const d = db.createDraft({ ...a, vars: withBrandVars(vars, brand_id) });
+  async ({ attachments = [], brand_id, vars, signature, signature_html, ...a }) => {
+    const d = db.createDraft({ ...a, ...signatureFields({ signature, signature_html }), vars: withBrandVars(vars, brand_id) });
     const files = attachAll(d.id, attachments);
     return ok({
       id: d.id, status: d.status, recipients: d.recipients.length,
@@ -328,7 +422,7 @@ tool(
 
 tool(
   'update_draft',
-  'Ändert einen Entwurf: Betreff, Inhalt, Modus, Absender, Header/Footer (null = entfernen), Marke (brand_id, null = keine), '
+  'Ändert einen Entwurf: Betreff, Inhalt, Modus, Absender, Header/Footer (null = entfernen), Signatur (auto/none/custom), Marke (brand_id, null = keine), '
   + 'Variablen, Öffnungs-Messung. Nur angegebene Felder ändern sich.',
   {
     id: z.number().int(),
@@ -344,10 +438,12 @@ tool(
     vars: z.record(z.string()).optional().describe('Entwurfs-Variablen (werden mit den bestehenden gemischt)'),
     track_opens: z.boolean().nullable().optional()
       .describe('Öffnungen dieser Mail messen; null = globale Einstellung übernehmen'),
+    ...signatureShape,
   },
-  async ({ id, brand_id, vars, ...patch }) => {
+  async ({ id, brand_id, vars, signature, signature_html, ...patch }) => {
     const cur = db.getDraft(id);
     if (!cur) throw new Error('Entwurf nicht gefunden');
+    Object.assign(patch, signatureFields({ signature, signature_html }));
     if (brand_id !== undefined || vars !== undefined) {
       let curVars = {};
       try { curVars = cur.vars ? JSON.parse(cur.vars) : {}; } catch { /* egal */ }
@@ -634,7 +730,8 @@ tool(
     attachments: z.array(attachmentSchema).optional().default([])
       .describe('Datei-Anhänge, z.B. [{"path":"~/Downloads/Angebot.pdf"}] – zusammen max. 20 MB'),
   },
-  async ({ template_id, attachments = [], brand_id, vars, ...a }) => {
+  async ({ template_id, attachments = [], brand_id, vars, signature, signature_html, ...a }) => {
+    Object.assign(a, signatureFields({ signature, signature_html }));
     const t = db.getTemplate(template_id);
     if (!t) throw new Error('Vorlage nicht gefunden');
     const d = db.createDraft({ ...a, subject: t.subject, html: t.html, vars: withBrandVars(vars, brand_id) });
@@ -670,6 +767,7 @@ const accountShape = {
   reply_to: z.string().email().optional(),
   default_header_template_id: z.number().int().optional().describe('Standard-Header-Vorlage für neue Entwürfe dieses Absenders'),
   default_footer_template_id: z.number().int().optional().describe('Standard-Footer-Vorlage für neue Entwürfe dieses Absenders'),
+  signature_html: z.string().optional().describe('Feste Signatur dieses Postfachs (HTML), siehe set_signature'),
 };
 
 tool(
@@ -1938,11 +2036,13 @@ tool(
     cc: z.array(z.string()).optional().describe('Zusätzliche Cc-Adressen'),
     send: z.boolean().optional().default(false)
       .describe('Sofort senden statt nur einen Entwurf anzulegen – nur auf ausdrücklichen Wunsch'),
+    ...signatureShape,
   },
-  async ({ message_id, html, text, subject, quote, reply_all, cc, send }) => {
+  async ({ message_id, html, text, subject, quote, reply_all, cc, send, signature, signature_html }) => {
     const { draft, message, to, cc: ccList, threaded } = createReplyDraft(message_id, {
       html: html ?? null, text: text ?? null, subject: subject ?? null,
       quote, replyAll: reply_all, cc: cc || [],
+      ...signatureFields({ signature, signature_html }),
     });
     const base = {
       draft_id: draft.id,

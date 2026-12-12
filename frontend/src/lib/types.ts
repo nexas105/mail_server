@@ -22,6 +22,11 @@ export interface Account {
   has_imap?: boolean;
   default_header_template_id?: number | null;
   default_footer_template_id?: number | null;
+  // Feste Signatur des Postfachs; hängt automatisch an jeden Entwurf.
+  signature_html?: string | null;
+  signature_new?: 0 | 1 | null;     // bei neuen Mails anhängen
+  signature_reply?: 0 | 1 | null;   // bei Antworten anhängen
+  has_signature?: boolean;
   created_at: string;
   has_password?: boolean;
 }
@@ -101,6 +106,9 @@ export interface Draft {
   reply_message_id?: number | null;
   in_reply_to?: string | null;
   refs?: string | null;
+  // Signatur: null/'auto' = die des Postfachs, 'none' = ohne, 'custom' = signature_html.
+  signature_mode?: 'auto' | 'none' | 'custom' | null;
+  signature_html?: string | null;
   account?: Account | null;
 }
 

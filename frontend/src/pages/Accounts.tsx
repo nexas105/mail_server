@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { toast } from '../lib/toast';
 import { confirmDialog, promptDialog } from '../components/Dialog';
@@ -6,6 +6,11 @@ import { Icon } from '../components/Icon';
 import { Menu } from '../components/Menu';
 import { getSettings, setDefaultAccount } from '../lib/settings';
 import type { Account, Template } from '../lib/types';
+import type { HtmlEditorHandle } from '../components/HtmlEditor';
+import { wrapPreviewHtml } from '../lib/emailShell';
+import { SIGNATURE_PLACEHOLDERS, SIGNATURE_STARTER, hasContent } from '../lib/signature';
+
+const HtmlEditor = lazy(() => import('../components/HtmlEditor').then(m => ({ default: m.HtmlEditor })));
 
 /**
  * E-Mail-Konten als Meister/Detail statt „Formular links, Liste rechts".
@@ -26,6 +31,7 @@ interface Form {
   carddav_url: string; carddav_username: string; carddav_password: string;
   imap_host: string; imap_port: number | ''; imap_secure: boolean; imap_username: string; imap_password: string;
   default_header_template_id: number | ''; default_footer_template_id: number | '';
+  signature_html: string; signature_new: boolean; signature_reply: boolean;
 }
 
 const EMPTY: Form = {
@@ -34,6 +40,7 @@ const EMPTY: Form = {
   carddav_url: '', carddav_username: '', carddav_password: '',
   imap_host: '', imap_port: 993, imap_secure: true, imap_username: '', imap_password: '',
   default_header_template_id: '', default_footer_template_id: '',
+  signature_html: '', signature_new: true, signature_reply: true,
 };
 
 const toForm = (a: Account): Form => ({
@@ -46,9 +53,12 @@ const toForm = (a: Account): Form => ({
   imap_username: a.imap_username || '', imap_password: '',
   default_header_template_id: a.default_header_template_id ?? '',
   default_footer_template_id: a.default_footer_template_id ?? '',
+  signature_html: a.signature_html || '',
+  signature_new: a.signature_new !== 0,
+  signature_reply: a.signature_reply !== 0,
 });
 
-type Section = 'sender' | 'inbox' | 'contacts' | 'templates';
+type Section = 'sender' | 'signature' | 'inbox' | 'contacts' | 'templates';
 type Probe = { state: 'busy' | 'ok' | 'err'; message?: string; at?: number };
 type Selection = number | 'new' | null;
 
@@ -162,6 +172,9 @@ export function Accounts() {
       imap_username: form.imap_username.trim(),
       default_header_template_id: form.default_header_template_id || null,
       default_footer_template_id: form.default_footer_template_id || null,
+      // Leerer TinyMCE-Absatz ist keine Signatur.
+      signature_html: hasContent(form.signature_html) ? form.signature_html : '',
+      signature_new: form.signature_new, signature_reply: form.signature_reply,
     };
     if (form.password) body.password = form.password;
     if (form.carddav_password) body.carddav_password = form.carddav_password;
@@ -258,8 +271,9 @@ export function Accounts() {
   const headerTemplates = templates.filter(t => t.kind === 'header');
   const footerTemplates = templates.filter(t => t.kind === 'footer');
 
-  const sections: { key: Section; label: string; icon: 'mail' | 'inbox' | 'users' | 'template'; on?: boolean }[] = [
+  const sections: { key: Section; label: string; icon: 'mail' | 'inbox' | 'users' | 'template' | 'edit'; on?: boolean }[] = [
     { key: 'sender', label: 'Absender', icon: 'mail' },
+    { key: 'signature', label: 'Signatur', icon: 'edit', on: hasContent(form.signature_html) },
     { key: 'inbox', label: 'Empfang', icon: 'inbox', on: !!form.imap_host.trim() },
     { key: 'contacts', label: 'Kontakte', icon: 'users', on: !!form.carddav_url.trim() },
     { key: 'templates', label: 'Vorlagen', icon: 'template', on: !!(form.default_header_template_id || form.default_footer_template_id) },
@@ -471,6 +485,16 @@ export function Accounts() {
                   </>
                 )}
 
+                {section === 'signature' && (
+                  <SignatureSection
+                    accountId={isNew ? null : current?.id ?? null}
+                    form={form}
+                    onHtml={v => set('signature_html', v)}
+                    onNew={v => set('signature_new', v)}
+                    onReply={v => set('signature_reply', v)}
+                  />
+                )}
+
                 {section === 'inbox' && (
                   <>
                     <div className="muted small" style={{ marginBottom: 4 }}>
@@ -585,6 +609,135 @@ export function Accounts() {
           </div>
         </div>
       )}
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ Signatur */
+
+interface SigPreview { html: string; mail_html: string; text: string; unresolved: string[] }
+
+/**
+ * Signatur des Postfachs: Editor links, Vorschau rechts. Die Vorschau rendert
+ * der Server (gleicher Weg wie beim Versand: Konto-Platzhalter, Standardmarke,
+ * Standardwerte) – mit den ungespeicherten Formularwerten, also live.
+ */
+function SignatureSection({ accountId, form, onHtml, onNew, onReply }: {
+  accountId: number | null; form: Form;
+  onHtml: (v: string) => void; onNew: (v: boolean) => void; onReply: (v: boolean) => void;
+}) {
+  const editorRef = useRef<HtmlEditorHandle>(null);
+  const [preview, setPreview] = useState<SigPreview | null>(null);
+  const [view, setView] = useState<'mail' | 'text'>('mail');
+  const [device, setDevice] = useState<'desktop' | 'mobile'>('desktop');
+  const filled = hasContent(form.signature_html);
+
+  useEffect(() => {
+    if (!accountId || !filled) { setPreview(null); return; }
+    const t = setTimeout(() => {
+      api<SigPreview>(`/accounts/${accountId}/signature/preview`, {
+        method: 'POST',
+        body: {
+          html: form.signature_html,
+          account: { name: form.name, from_name: form.from_name, from_email: form.from_email, reply_to: form.reply_to },
+        },
+      }).then(setPreview).catch(() => {});
+    }, 350);
+    return () => clearTimeout(t);
+  }, [accountId, filled, form.signature_html, form.name, form.from_name, form.from_email, form.reply_to]);
+
+  return (
+    <>
+      <div className="muted small" style={{ marginBottom: 10 }}>
+        Die Signatur gehört zu diesem Postfach und kommt <strong>automatisch</strong> unter jede Mail mit diesem
+        Absender – im Editor, in der Vorschau, beim Test und beim Versand, auch über MCP. Bei Antworten steht sie
+        über dem Zitat. Im Entwurf lässt sie sich einzeln abschalten.
+      </div>
+
+      <div className="sig-switches">
+        <label className="sig-switch">
+          <input type="checkbox" checked={form.signature_new} onChange={e => onNew(e.target.checked)} />
+          <span>Bei neuen Mails</span>
+        </label>
+        <label className="sig-switch">
+          <input type="checkbox" checked={form.signature_reply} onChange={e => onReply(e.target.checked)} />
+          <span>Bei Antworten</span>
+        </label>
+      </div>
+
+      <div className="sig-layout">
+        <div className="sig-edit">
+          <div className="sig-chips">
+            {SIGNATURE_PLACEHOLDERS.map(p => (
+              <button key={p.key} type="button" className="chip" title={`{{${p.key}}} einfügen`}
+                onClick={() => editorRef.current?.insert(`{{${p.key}}}`)}>
+                {p.label}
+              </button>
+            ))}
+            {!filled && (
+              <button type="button" className="btn ghost sm" onClick={() => onHtml(SIGNATURE_STARTER)}>
+                <Icon name="sparkle" size={13} /> Vorlage einsetzen
+              </button>
+            )}
+            {filled && (
+              <button type="button" className="btn ghost sm" onClick={() => onHtml('')}>
+                <Icon name="trash" size={13} /> Entfernen
+              </button>
+            )}
+          </div>
+          <Suspense fallback={<div className="skel" style={{ height: 220 }} />}>
+            <HtmlEditor ref={editorRef} value={form.signature_html} onChange={onHtml} rows={9}
+              placeholder="Viele Grüße …" />
+          </Suspense>
+          <div className="muted small" style={{ marginTop: 6 }}>
+            Platzhalter wie <code>{'{{from_name}}'}</code> füllt das Postfach, <code>{'{{firma}}'}</code> oder
+            Markenfarben die Marke des Entwurfs. Logos aus der Medien-Bibliothek werden beim Versand eingebettet.
+          </div>
+        </div>
+
+        <div className="sig-preview">
+          <div className="toolbar" style={{ marginBottom: 8 }}>
+            <strong className="grow small">Vorschau</strong>
+            <div className="tabs2" style={{ margin: 0 }}>
+              <button className={view === 'mail' ? 'active' : ''} onClick={() => setView('mail')}>Mail</button>
+              <button className={view === 'text' ? 'active' : ''} onClick={() => setView('text')}>Text</button>
+            </div>
+            {view === 'mail' && (
+              <div className="tabs2" style={{ margin: 0 }}>
+                <button className={device === 'desktop' ? 'active' : ''} title="Desktop-Breite" onClick={() => setDevice('desktop')}>
+                  <Icon name="monitor" size={13} />
+                </button>
+                <button className={device === 'mobile' ? 'active' : ''} title="Mobil-Breite (375 px)" onClick={() => setDevice('mobile')}>
+                  <Icon name="smartphone" size={13} />
+                </button>
+              </div>
+            )}
+          </div>
+          {!accountId ? (
+            <div className="empty" style={{ padding: 22 }}>Vorschau nach dem Anlegen des Kontos.</div>
+          ) : !filled ? (
+            <div className="empty" style={{ padding: 22 }}>
+              <Icon name="edit" size={22} />Noch keine Signatur – Mails gehen ohne raus.
+            </div>
+          ) : view === 'mail' ? (
+            <div className={'preview-frame ' + device}>
+              <iframe className="preview sig-frame" title="Signatur-Vorschau" sandbox=""
+                srcDoc={preview ? wrapPreviewHtml(preview.mail_html) : ''} />
+            </div>
+          ) : (
+            <pre className="sig-text">{preview?.text ?? ''}</pre>
+          )}
+          {preview && preview.unresolved.length > 0 && (
+            <div className="acct-probe err" style={{ marginTop: 8 }}>
+              <Icon name="alert" size={13} />
+              <span className="grow">
+                Ohne Wert in der Vorschau: {preview.unresolved.map(k => `{{${k}}}`).join(', ')} – kommt aus Marke,
+                Entwurf oder Empfänger, sonst bleibt es leer stehen.
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
     </>
   );
 }

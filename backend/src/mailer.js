@@ -1,12 +1,14 @@
 import nodemailer from 'nodemailer';
 import {
   getAccount, decrypt, getDraft, getRecipients,
-  setDraftStatus, setRecipientResult, logSendEvent, attachmentsForSend, composeDraftHtml,
+  setDraftStatus, setRecipientResult, logSendEvent, attachmentsForSend, composeDraftHtml, draftSignature,
   getCustomFieldDefaults, getAsset, listAttachments, hasSuccessfulTestSend,
   getAllSettings, setRecipientToken, ensureRelayRef, getMessage, setMessageAnswered,
+  getBrand, getDefaultBrand, brandVars,
 } from './db.js';
 import { newTrackingToken, withPixel, trackingBaseUrl, opensEnabledGlobally } from './tracking.js';
 import { isPrivateHost } from './net-guard.js';
+import { fillAccountPlaceholders, insertSignature } from './signature.js';
 import { setFlags, sentMailbox, appendMessage } from './imap.js';
 
 // Umschließt das fertige Mail-HTML mit einem mobil-optimierten Dokument:
@@ -178,6 +180,18 @@ function htmlToText(html) {
     .replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/**
+ * Text-Teil der Mail. Ohne eigenen Text wird er aus dem fertigen HTML erzeugt
+ * (Signatur steckt dann schon drin). Mit eigenem Text kommt die Signatur nach
+ * dem üblichen Trenner „-- " dazu – sonst fehlte sie in der Textfassung.
+ */
+export function composeDraftText(draft, composed, toText = htmlToText) {
+  if (!String(draft.text || '').trim()) return toText(composed);
+  const sig = draftSignature(draft).html;
+  const sigText = sig ? htmlToText(sig) : '';
+  return sigText ? `${draft.text}\n\n-- \n${sigText}` : draft.text;
+}
+
 // Wie htmlToText, aber Zitatblöcke bekommen ihr „> ". Getrennt gehalten, weil
 // der Aufbau zweistufig ist: erst die Blöcke herausschneiden, dann der Rest.
 function htmlToQuotedText(html) {
@@ -207,9 +221,33 @@ export function renderPreview(draftId, recipientId = null) {
   return {
     subject: personalize(draft.subject, vars),
     html: personalize(composed, vars),
-    text: personalize(draft.text || htmlToText(composed), vars),
+    text: personalize(composeDraftText(draft, composed), vars),
     to: r ? (r.name ? `${r.name} <${r.email}>` : r.email) : '(kein Empfänger)',
     mode: draft.mode,
+    signature: draftSignature(draft).source,
+  };
+}
+
+/**
+ * Vorschau einer Signatur ohne Entwurf: so, wie sie unter einer kurzen
+ * Beispiel-Mail beim Empfänger aussieht (Konto-Platzhalter, Marke und
+ * Standardwerte aufgelöst). Für Oberfläche und MCP (get/set/preview_signature).
+ */
+export function renderSignaturePreview(account, signatureHtml, { brandId, recipient } = {}) {
+  const brand = brandId ? getBrand(brandId) : getDefaultBrand();
+  const vars = {
+    ...getCustomFieldDefaults(), ...brandVars(brand),
+    name: recipient?.name || 'Max Mustermann', email: recipient?.email || 'max@example.com',
+  };
+  const sig = fillAccountPlaceholders(signatureHtml, account);
+  const sample = '<p>Hallo {{name}},</p>\n<p>das ist eine Beispiel-Mail, damit du siehst, wie die Signatur unter dem Text sitzt.</p>';
+  const mail = personalize(insertSignature(sample, sig), vars);
+  const only = personalize(sig, vars);
+  return {
+    html: only,
+    mail_html: mail,
+    text: htmlToText(only),
+    unresolved: unresolvedKeys(only),
   };
 }
 
@@ -249,7 +287,7 @@ export async function sendTestMail(draftId, toEmail) {
     to: toEmail,
     subject: '[TEST] ' + personalize(draft.subject, vars),
     html: wrapEmailHtml(personalize(composed, vars)),
-    text: personalize(draft.text || htmlToText(composed), vars),
+    text: personalize(composeDraftText(draft, composed), vars),
     attachments: attachments.length ? attachments : undefined,
   });
   logSendEvent({
@@ -394,7 +432,7 @@ export async function sendDraft(draftId, onProgress = () => {}, opts = {}) {
         bcc: bcc.length ? bcc.map(addr) : undefined,
         subject: personalize(draft.subject, base),
         html: withPixel(wrapEmailHtml(personalize(composed, base)), singleToken),
-        text: personalize(draft.text || toText(composed), base),
+        text: personalize(composeDraftText(draft, composed, toText), base),
         inReplyTo, references,
         headers: {
           'X-Relay-Draft': String(draftId),
@@ -426,7 +464,7 @@ export async function sendDraft(draftId, onProgress = () => {}, opts = {}) {
           bcc: bcc.length ? bcc.map(addr) : undefined,
           subject: personalize(draft.subject, vars),
           html: withPixel(wrapEmailHtml(personalize(composed, vars)), token),
-          text: personalize(draft.text || toText(composed), vars),
+          text: personalize(composeDraftText(draft, composed, toText), vars),
           inReplyTo, references,
           // Hilft der Bounce-Zuordnung: die Meldung zitiert die Kopfzeilen zurück.
           // X-Relay-Ref ist der eigentliche Beleg (unerratbar, kontogebunden);

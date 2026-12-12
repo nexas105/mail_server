@@ -4,6 +4,7 @@ import { api } from '../lib/api';
 import { toast } from '../lib/toast';
 import { personalize } from '../lib/personalize';
 import { wrapPreviewHtml } from '../lib/emailShell';
+import { insertSignature, resolveSignature, type SignatureMode } from '../lib/signature';
 import { brandSwatch, isPaletteKey } from '../lib/brandPalette';
 import { previewVars } from '../lib/previewVars';
 import { confirmDialog } from '../components/Dialog';
@@ -64,6 +65,9 @@ export function DraftEditor() {
   const [footerId, setFooterId] = useState<number | ''>('');
   const [headerCustom, setHeaderCustom] = useState('');
   const [footerCustom, setFooterCustom] = useState('');
+  // Signatur: 'auto' = die feste des Postfachs (Standard), 'none', 'custom'.
+  const [sigMode, setSigMode] = useState<SignatureMode>('auto');
+  const [sigCustom, setSigCustom] = useState('');
   const [contentTab, setContentTab] = useState<'html' | 'text'>('html');
   const editorRef = useRef<HtmlEditorHandle>(null);
   const subjectRef = useRef<HTMLInputElement>(null);
@@ -122,6 +126,8 @@ export function DraftEditor() {
     setFooterCustom(d.footer_html || '');
     setHeaderMode(d.header_template_id ? 'template' : d.header_html ? 'custom' : 'none');
     setFooterMode(d.footer_template_id ? 'template' : d.footer_html ? 'custom' : 'none');
+    setSigMode((d.signature_mode as SignatureMode) || 'auto');
+    setSigCustom(d.signature_html || '');
     try { setDraftVars(d.vars ? JSON.parse(d.vars) : {}); } catch { setDraftVars({}); }
     setTrackOpens(d.track_opens ?? null);
   }, []);
@@ -200,7 +206,9 @@ export function DraftEditor() {
     footer_html: footerMode === 'custom' ? footerCustom : null,
     vars: filledDraftVars,
     track_opens: trackOpens,
-  }), [accountId, subject, html, text, mode, replyTo, headerMode, footerMode, headerId, footerId, headerCustom, footerCustom, filledDraftVars, trackOpens]);
+    signature_mode: sigMode,
+    signature_html: sigMode === 'custom' ? sigCustom : null,
+  }), [accountId, subject, html, text, mode, replyTo, headerMode, footerMode, headerId, footerId, headerCustom, footerCustom, filledDraftVars, trackOpens, sigMode, sigCustom]);
 
   const save = useCallback(async (silent = false) => {
     await api('/drafts/' + draftId, { method: 'PUT', body: saveBody() });
@@ -457,7 +465,14 @@ export function DraftEditor() {
   const footerHtml = footerMode === 'template'
     ? (footerId ? (templates.find(t => t.id === footerId)?.html ?? '') : '')
     : footerMode === 'custom' ? footerCustom : '';
-  const composedHtml = (headerHtml ? headerHtml + '\n' : '') + html + (footerHtml ? '\n' + footerHtml : '');
+  // Signatur genau wie der Server: aus dem aktuell gewählten Postfach, unter
+  // den Text bzw. über das Zitat (lib/signature.ts spiegelt signature.js).
+  const sigAccount = accounts.find(a => a.id === accountId) ?? null;
+  const signature = resolveSignature({
+    signature_mode: sigMode, signature_html: sigCustom,
+    reply_message_id: draft?.reply_message_id, in_reply_to: draft?.in_reply_to,
+  }, sigAccount);
+  const composedHtml = (headerHtml ? headerHtml + '\n' : '') + insertSignature(html, signature.html) + (footerHtml ? '\n' + footerHtml : '');
 
   const customFields = useMemo(() => {
     const found = new Set<string>();
@@ -648,6 +663,10 @@ export function DraftEditor() {
                   <span>Body</span>
                   <strong>{html.trim() ? 'Inhalt vorhanden' : 'Noch leer'}</strong>
                 </a>
+                <a href="#draft-signature" className={signature.source ? 'active' : ''}>
+                  <span>Signatur</span>
+                  <strong>{signature.source === 'account' ? 'Vom Postfach' : signature.source === 'custom' ? 'Eigene' : 'Ohne Signatur'}</strong>
+                </a>
                 <a href="#draft-footer" className={footerMode !== 'none' ? 'active' : ''}>
                   <span>Footer</span>
                   <strong>{footerMode === 'template' ? (footerTemplates.find(t => t.id === footerId)?.name || 'Vorlage wählen') : footerMode === 'custom' ? 'Eigenes HTML' : 'Ohne Footer'}</strong>
@@ -774,6 +793,39 @@ export function DraftEditor() {
                 {headerMode === 'custom' && (
                   <textarea rows={5} style={{ marginTop: 10 }} value={headerCustom} placeholder="<div>…Header-HTML…</div>"
                     onChange={e => setHeaderCustom(e.target.value)} />
+                )}
+              </div>
+
+              <div className="card" id="draft-signature">
+                <h2>Signatur</h2>
+                <div className="muted small" style={{ marginBottom: 10 }}>
+                  Kommt automatisch unter deinen Text{draft.reply_message_id || draft.in_reply_to ? ' (über das Zitat)' : ''}.
+                  Die feste Signatur pflegst du am Postfach unter <Link to={ROUTES.manage.accounts}>Konten → Signatur</Link>.
+                </div>
+                <div className="opt-row">
+                  <button className={'opt-tile' + (sigMode === 'auto' ? ' active' : '')} onClick={() => setSigMode('auto')}>
+                    Vom Postfach
+                    <small>{!sigAccount ? 'Kein Absender gewählt'
+                      : !sigAccount.has_signature ? 'Postfach hat keine'
+                        : sigMode === 'auto' && !signature.source ? 'Für diesen Mail-Typ aus' : sigAccount.name}</small>
+                  </button>
+                  <button className={'opt-tile' + (sigMode === 'none' ? ' active' : '')} onClick={() => setSigMode('none')}>
+                    Ohne Signatur<small>Nur für diesen Entwurf</small>
+                  </button>
+                  <button className={'opt-tile' + (sigMode === 'custom' ? ' active' : '')}
+                    onClick={() => { if (!sigCustom && sigAccount?.signature_html) setSigCustom(sigAccount.signature_html); setSigMode('custom'); }}>
+                    Eigene<small>Nur für diesen Entwurf</small>
+                  </button>
+                </div>
+                {sigMode === 'custom' && (
+                  <textarea rows={5} style={{ marginTop: 10 }} value={sigCustom} placeholder="<p>Viele Grüße<br>{{from_name}}</p>"
+                    onChange={e => setSigCustom(e.target.value)} />
+                )}
+                {signature.html && (
+                  <div className="sig-inline">
+                    <iframe tabIndex={-1} title="Signatur" sandbox=""
+                      srcDoc={wrapPreviewHtml(personalize(signature.html, galleryVars))} />
+                  </div>
                 )}
               </div>
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeUrl } from './net-guard.js';
 import { DATA_DIR, CONTENT_SEED_FILE, ACCOUNTS_SEED_FILE } from './paths.js';
+import { resolveSignature, insertSignature, SIGNATURE_MODES } from './signature.js';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -242,6 +243,14 @@ for (const [table, col, def] of [
   ['drafts', 'in_reply_to', 'TEXT'],          // Message-ID der Originalmail
   ['drafts', 'refs', 'TEXT'],                 // References fuer die Antwort
   ['drafts', 'track_opens', 'INTEGER'],       // NULL = globale Einstellung
+  // Signatur je Postfach (siehe signature.js). Am Konto: HTML und ob sie bei
+  // neuen Mails bzw. Antworten automatisch drankommt. Am Entwurf: NULL/'auto'
+  // = die des Kontos, 'none' = ohne, 'custom' = eigene (signature_html).
+  ['accounts', 'signature_html', 'TEXT'],
+  ['accounts', 'signature_new', 'INTEGER NOT NULL DEFAULT 1'],
+  ['accounts', 'signature_reply', 'INTEGER NOT NULL DEFAULT 1'],
+  ['drafts', 'signature_mode', 'TEXT'],
+  ['drafts', 'signature_html', 'TEXT'],
 ]) {
   try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); }
   catch { /* column already exists */ }
@@ -381,8 +390,8 @@ export function trackingStats(draftId) {
 
 // ---- Account data access --------------------------------------------------
 export function listAccounts() {
-  return db.prepare('SELECT id, name, host, port, secure, username, from_name, from_email, reply_to, carddav_url, carddav_username, imap_host, imap_port, imap_secure, imap_username, default_header_template_id, default_footer_template_id, created_at FROM accounts ORDER BY name').all()
-    .map(a => ({ ...a, has_carddav: !!a.carddav_url, has_imap: !!a.imap_host }));
+  return db.prepare('SELECT id, name, host, port, secure, username, from_name, from_email, reply_to, carddav_url, carddav_username, imap_host, imap_port, imap_secure, imap_username, default_header_template_id, default_footer_template_id, signature_html, signature_new, signature_reply, created_at FROM accounts ORDER BY name').all()
+    .map(a => ({ ...a, has_carddav: !!a.carddav_url, has_imap: !!a.imap_host, has_signature: !!(a.signature_html && a.signature_html.trim()) }));
 }
 export function getAccount(id) {
   return db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
@@ -390,14 +399,16 @@ export function getAccount(id) {
 export function createAccount(a) {
   // Die CardDAV-URL bekommt später das Passwort per Basic-Auth – kein internes Ziel.
   if (a.carddav_url) assertSafeUrl(a.carddav_url, { purpose: 'CardDAV' });
-  const r = db.prepare(`INSERT INTO accounts (name, host, port, secure, username, password_enc, from_name, from_email, reply_to, carddav_url, carddav_username, carddav_password_enc, imap_host, imap_port, imap_secure, imap_username, imap_password_enc, default_header_template_id, default_footer_template_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  const r = db.prepare(`INSERT INTO accounts (name, host, port, secure, username, password_enc, from_name, from_email, reply_to, carddav_url, carddav_username, carddav_password_enc, imap_host, imap_port, imap_secure, imap_username, imap_password_enc, default_header_template_id, default_footer_template_id, signature_html, signature_new, signature_reply)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     a.name, a.host, a.port ?? 587, a.secure ? 1 : 0, a.username,
     encrypt(a.password), a.from_name ?? null, a.from_email, a.reply_to || null,
     a.carddav_url || null, a.carddav_username || null, a.carddav_password ? encrypt(a.carddav_password) : null,
     a.imap_host || null, a.imap_port ?? null, a.imap_secure != null ? (a.imap_secure ? 1 : 0) : null,
     a.imap_username || null, a.imap_password ? encrypt(a.imap_password) : null,
-    a.default_header_template_id || null, a.default_footer_template_id || null);
+    a.default_header_template_id || null, a.default_footer_template_id || null,
+    a.signature_html || null, a.signature_new === false || a.signature_new === 0 ? 0 : 1,
+    a.signature_reply === false || a.signature_reply === 0 ? 0 : 1);
   return getAccountPublic(r.lastInsertRowid);
 }
 export function updateAccount(id, a) {
@@ -424,7 +435,7 @@ export function updateAccount(id, a) {
   if (nullable(a.carddav_url !== undefined ? a.carddav_url : cur.carddav_url) && changed('carddav_url', nullable)) {
     if (!a.carddav_password) throw new Error('Beim Wechsel der CardDAV-Adresse muss das CardDAV-Passwort neu eingegeben werden');
   }
-  db.prepare(`UPDATE accounts SET name=?, host=?, port=?, secure=?, username=?, password_enc=?, from_name=?, from_email=?, reply_to=?, carddav_url=?, carddav_username=?, carddav_password_enc=?, imap_host=?, imap_port=?, imap_secure=?, imap_username=?, imap_password_enc=?, default_header_template_id=?, default_footer_template_id=? WHERE id=?`).run(
+  db.prepare(`UPDATE accounts SET name=?, host=?, port=?, secure=?, username=?, password_enc=?, from_name=?, from_email=?, reply_to=?, carddav_url=?, carddav_username=?, carddav_password_enc=?, imap_host=?, imap_port=?, imap_secure=?, imap_username=?, imap_password_enc=?, default_header_template_id=?, default_footer_template_id=?, signature_html=?, signature_new=?, signature_reply=? WHERE id=?`).run(
     a.name ?? cur.name, a.host ?? cur.host, a.port ?? cur.port,
     (a.secure ?? cur.secure) ? 1 : 0, a.username ?? cur.username,
     a.password ? encrypt(a.password) : cur.password_enc,
@@ -439,7 +450,10 @@ export function updateAccount(id, a) {
     a.imap_username !== undefined ? (a.imap_username || null) : cur.imap_username,
     a.imap_password ? encrypt(a.imap_password) : cur.imap_password_enc,
     a.default_header_template_id !== undefined ? (a.default_header_template_id || null) : cur.default_header_template_id,
-    a.default_footer_template_id !== undefined ? (a.default_footer_template_id || null) : cur.default_footer_template_id, id);
+    a.default_footer_template_id !== undefined ? (a.default_footer_template_id || null) : cur.default_footer_template_id,
+    a.signature_html !== undefined ? (a.signature_html || null) : cur.signature_html,
+    a.signature_new !== undefined ? (a.signature_new ? 1 : 0) : cur.signature_new,
+    a.signature_reply !== undefined ? (a.signature_reply ? 1 : 0) : cur.signature_reply, id);
   return getAccountPublic(id);
 }
 export function deleteAccount(id) {
@@ -448,19 +462,21 @@ export function deleteAccount(id) {
 export function duplicateAccount(id, newName) {
   const a = getAccount(id);
   if (!a) return null;
-  const r = db.prepare(`INSERT INTO accounts (name, host, port, secure, username, password_enc, from_name, from_email, reply_to, carddav_url, carddav_username, carddav_password_enc, imap_host, imap_port, imap_secure, imap_username, imap_password_enc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  const r = db.prepare(`INSERT INTO accounts (name, host, port, secure, username, password_enc, from_name, from_email, reply_to, carddav_url, carddav_username, carddav_password_enc, imap_host, imap_port, imap_secure, imap_username, imap_password_enc, default_header_template_id, default_footer_template_id, signature_html, signature_new, signature_reply)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     newName || `${a.name} (Kopie)`, a.host, a.port, a.secure, a.username,
     a.password_enc, a.from_name, a.from_email, a.reply_to,
     a.carddav_url, a.carddav_username, a.carddav_password_enc,
-    a.imap_host, a.imap_port, a.imap_secure, a.imap_username, a.imap_password_enc);
+    a.imap_host, a.imap_port, a.imap_secure, a.imap_username, a.imap_password_enc,
+    a.default_header_template_id, a.default_footer_template_id,
+    a.signature_html, a.signature_new ?? 1, a.signature_reply ?? 1);
   return getAccountPublic(r.lastInsertRowid);
 }
 export function getAccountPublic(id) {
   const a = getAccount(id);
   if (!a) return null;
   const { password_enc, carddav_password_enc, imap_password_enc, ...pub } = a;
-  return { ...pub, has_password: !!password_enc, has_carddav: !!a.carddav_url, has_imap: !!a.imap_host };
+  return { ...pub, has_password: !!password_enc, has_carddav: !!a.carddav_url, has_imap: !!a.imap_host, has_signature: !!(a.signature_html && a.signature_html.trim()) };
 }
 // CardDAV-Zugangsdaten; fällt auf die SMTP-Zugangsdaten des Accounts zurück.
 export function getCardDavCreds(account) {
@@ -507,11 +523,13 @@ export function createDraft(d) {
   const varsJson = vars && typeof vars === 'object' ? JSON.stringify(vars) : (vars ?? null);
   const headerSnapshot = headerId ? (getTemplate(headerId)?.html || null) : (d.header_html || null);
   const footerSnapshot = footerId ? (getTemplate(footerId)?.html || null) : (d.footer_html || null);
-  const r = db.prepare(`INSERT INTO drafts (account_id, subject, html, text, mode, reply_to, header_template_id, footer_template_id, header_html, footer_html, vars, reply_message_id, in_reply_to, refs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  const sig = normSignature(d.signature_mode, d.signature_html);
+  const r = db.prepare(`INSERT INTO drafts (account_id, subject, html, text, mode, reply_to, header_template_id, footer_template_id, header_html, footer_html, vars, reply_message_id, in_reply_to, refs, signature_mode, signature_html)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     d.account_id ?? null, d.subject ?? '', d.html ?? '', d.text ?? '', d.mode ?? 'batch', d.reply_to || null,
     headerId, footerId, headerSnapshot, footerSnapshot, varsJson,
-    d.reply_message_id ?? null, d.in_reply_to || null, d.refs || null);
+    d.reply_message_id ?? null, d.in_reply_to || null, d.refs || null,
+    sig.mode, sig.html);
   const id = r.lastInsertRowid;
   if (Array.isArray(d.recipients)) addRecipients(id, d.recipients);
   return getDraft(id);
@@ -534,11 +552,14 @@ export function updateDraft(id, d) {
   const nextTrack = d.track_opens !== undefined
     ? (d.track_opens == null ? null : (d.track_opens ? 1 : 0))
     : cur.track_opens;
-  db.prepare(`UPDATE drafts SET account_id=?, subject=?, html=?, text=?, mode=?, reply_to=?, header_template_id=?, footer_template_id=?, header_html=?, footer_html=?, vars=?, track_opens=?, updated_at=datetime('now') WHERE id=?`).run(
+  const sig = normSignature(
+    d.signature_mode !== undefined ? d.signature_mode : cur.signature_mode,
+    d.signature_html !== undefined ? d.signature_html : cur.signature_html);
+  db.prepare(`UPDATE drafts SET account_id=?, subject=?, html=?, text=?, mode=?, reply_to=?, header_template_id=?, footer_template_id=?, header_html=?, footer_html=?, vars=?, track_opens=?, signature_mode=?, signature_html=?, updated_at=datetime('now') WHERE id=?`).run(
     d.account_id ?? cur.account_id, d.subject ?? cur.subject, d.html ?? cur.html,
     d.text ?? cur.text, d.mode ?? cur.mode,
     d.reply_to !== undefined ? (d.reply_to || null) : cur.reply_to,
-    nextHeaderId, nextFooterId, nextHeaderHtml, nextFooterHtml, varsJson, nextTrack, id);
+    nextHeaderId, nextFooterId, nextHeaderHtml, nextFooterHtml, varsJson, nextTrack, sig.mode, sig.html, id);
   return getDraft(id);
 }
 // Setzt Header/Footer-HTML um den Body (für Vorschau & Versand).
@@ -549,7 +570,25 @@ export function composeDraftHtml(draft) {
   const footer = draft.footer_template_id ? getTemplate(draft.footer_template_id) : null;
   const headerHtml = draft.header_html || header?.html || '';
   const footerHtml = draft.footer_html || footer?.html || '';
-  return (headerHtml ? headerHtml + '\n' : '') + (draft.html || '') + (footerHtml ? '\n' + footerHtml : '');
+  const body = insertSignature(draft.html || '', draftSignature(draft).html);
+  return (headerHtml ? headerHtml + '\n' : '') + body + (footerHtml ? '\n' + footerHtml : '');
+}
+
+/** Signatur-Modus prüfen; eigene Signatur nur im Modus 'custom' behalten. */
+function normSignature(mode, html) {
+  const m = mode == null || mode === '' ? null : String(mode);
+  if (m != null && !SIGNATURE_MODES.includes(m)) throw new Error(`signature_mode muss ${SIGNATURE_MODES.join(', ')} sein`);
+  return { mode: m === 'auto' ? null : m, html: m === 'custom' ? (html || null) : null };
+}
+
+/**
+ * Die Signatur, die dieser Entwurf bekommt – immer aus dem aktuellen Konto
+ * gelesen, damit eine Änderung am Postfach auch offene Entwürfe erreicht.
+ * @returns {{ html: string, source: 'account'|'custom'|null }}
+ */
+export function draftSignature(draft) {
+  const account = draft?.account_id ? getAccount(draft.account_id) : null;
+  return resolveSignature(draft, account);
 }
 export function addRecipients(draftId, recipients) {
   const stmt = db.prepare('INSERT INTO recipients (draft_id, kind, email, name, vars) VALUES (?, ?, ?, ?, ?)');
@@ -655,11 +694,11 @@ export function deleteDraft(id) {
 export function duplicateDraft(id) {
   const d = getDraft(id);
   if (!d) return null;
-  const r = db.prepare(`INSERT INTO drafts (account_id, subject, html, text, mode, reply_to, header_template_id, footer_template_id, header_html, footer_html, reply_message_id, in_reply_to, refs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  const r = db.prepare(`INSERT INTO drafts (account_id, subject, html, text, mode, reply_to, header_template_id, footer_template_id, header_html, footer_html, reply_message_id, in_reply_to, refs, signature_mode, signature_html)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     d.account_id, d.subject, d.html, d.text, d.mode, d.reply_to,
     d.header_template_id, d.footer_template_id, d.header_html, d.footer_html,
-    d.reply_message_id, d.in_reply_to, d.refs);
+    d.reply_message_id, d.in_reply_to, d.refs, d.signature_mode ?? null, d.signature_html ?? null);
   const newId = r.lastInsertRowid;
   addRecipients(newId, d.recipients.map(x => ({ email: x.email, name: x.name, kind: x.kind, vars: x.vars ?? undefined })));
   return getDraft(newId);
