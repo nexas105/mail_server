@@ -1,5 +1,6 @@
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
+import { mailStored } from './webhooks.js';
 import {
   getImapCreds, insertMessage, maxMessageUid, addMessageAttachment,
   getMessageByUid, findSentRecipient, recordBounce, markMessageBounce, recipientAccountId,
@@ -218,7 +219,7 @@ export async function fetchInbox(account, { folder = 'INBOX', limit = 50, onProg
           || (env.replyTo || []).map(a => (a.name ? `"${a.name}" <${a.address}>` : a.address)).join(', ')
           || null;
         const chain = [...parseReferences(parsed.references), ...parseReferences(parsed.inReplyTo || env.inReplyTo)];
-        const { id: localId, isNew } = insertMessage({
+        const row = {
           account_id: account.id,
           folder,
           uid: msg.uid,
@@ -237,10 +238,12 @@ export async function fetchInbox(account, { folder = 'INBOX', limit = 50, onProg
           html,
           seen,
           flagged,
-        });
+        };
+        const { id: localId, isNew } = insertMessage(row);
         fetched++;
         if (isNew) {
           saved++;
+          mailStored(account, folder, msg.uid, parsed, row);
           bounced += noteBounce(account, folder, msg.uid, parsed) ? 1 : 0;
           if (localId) saveRealAttachments(localId, parsed.attachments);
         }

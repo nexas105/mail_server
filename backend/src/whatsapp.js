@@ -22,6 +22,7 @@ import qrcode from 'qrcode-generator';
 import * as db from './db.js';
 import { transcribeFile, transcriptionEnabled, ensureModel } from './transcribe.js';
 import { emit } from './wa-bus.js';
+import { waStored } from './webhooks.js';
 import { DATA_DIR } from './paths.js';
 
 const WA_DIR = path.join(DATA_DIR, 'whatsapp');
@@ -814,6 +815,7 @@ function wireEvents(session, sock, authDir) {
         db.setWaChatUnread(clean.chat_id, (chat?.unread || 0) + 1);
       }
       emit('message', { ...db.getWaChat(clean.chat_id), message: stored });
+      waStored(session, stored);
       if (stored) await maybeDownloadMedia(session, row, stored.id);
     }
   }));
@@ -1148,6 +1150,7 @@ export async function sendText(id, jid, text, { quotedWaId = null, origin = 'ui'
       db.insertWaMessages([clean]);
       const stored = db.getWaMessageByWaId(id, clean.chat_jid, clean.wa_id);
       emit('message', { ...db.getWaChat(clean.chat_id), message: stored });
+      waStored(session, stored);
       return stored;
     }
     return null;

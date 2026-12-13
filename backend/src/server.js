@@ -25,6 +25,7 @@ import { createReplyDraft } from './reply.js';
 import * as gh from './github.js';
 import * as wa from './whatsapp.js';
 import { autoSyncConfig, runAutoSync, startAutoSync } from './mail-sync.js';
+import { startWebhooks } from './webhooks.js';
 import * as brain from './brain.js';
 import { subscribe, ping as waPing, closeAllStreams, emit as waEmit } from './wa-bus.js';
 import { ROOT_DIR, STATIC_DIR, DATA_DIR } from './paths.js';
@@ -1595,6 +1596,7 @@ wa.startMediaCleanup();
 wa.startTranscriptionBacklog();
 // Alle Mail-Ordner regelmäßig abrufen (Standard 4× am Tag, in den Einstellungen änderbar).
 startAutoSync();
+startWebhooks();
 // Hält den Stream und Zwischenstationen wach.
 setInterval(waPing, 25000).unref();
 
