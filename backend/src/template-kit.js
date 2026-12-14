@@ -40,12 +40,12 @@ const band = ({ eyebrow = '', title = '{{firma}}', sub = '', align = 'left', big
   + (sub ? `<div style="margin:10px 0 0;font:400 15px/1.55 ${FONT};color:{{brand_on_color}}">${sub}</div>` : '')
   + `</td></tr>`;
 
-/** Schmale Kopfzeile: Wortmarke links, Website rechts. */
-const bar = () =>
+/** Schmale Kopfzeile: Wortmarke links, Website rechts (Absenderdaten des Postfachs). */
+const bar = ({ legacy = false } = {}) =>
   `<tr><td bgcolor="{{brand_color}}" class="sm-pad" style="background:{{brand_color}};padding:18px 32px">`
   + `<table ${T} width="100%"><tr>`
-  + `<td align="left" style="font:700 18px/1.3 ${FONT};letter-spacing:-.2px;color:{{brand_on_color}}">{{firma}}</td>`
-  + `<td align="right" style="font:400 12px/1.3 ${FONT};color:{{brand_on_color}}">{{website}}</td>`
+  + `<td align="left" style="font:700 18px/1.3 ${FONT};letter-spacing:-.2px;color:{{brand_on_color}}">${legacy ? '{{firma}}' : '{{from_absender}}'}</td>`
+  + `<td align="right" style="font:400 12px/1.3 ${FONT};color:{{brand_on_color}}">${legacy ? '{{website}}' : '{{from_website}}'}</td>`
   + `</tr></table></td></tr>`;
 
 const content = (inner, pad = '32px') =>
@@ -116,17 +116,60 @@ const card = (title, text) =>
   + `<div style="font:700 15px/1.4 ${FONT};color:{{brand_text}};margin-bottom:6px">${title}</div>`
   + `<div style="font:400 14px/1.6 ${FONT};color:{{brand_muted}}">${text}</div></td></tr></table>`;
 
-/** Fußzeile: Kontakt, Rechtliches, Abmeldung – im hellen Marken-Ton abgesetzt. */
-const footer = ({ note = '', legal = true } = {}) =>
-  `<tr><td bgcolor="{{brand_soft}}" class="sm-pad" style="background:{{brand_soft}};border-top:1px solid {{brand_border}};padding:24px 32px;font-family:${FONT}">`
-  + `<div style="font:600 14px/1.5 ${FONT};color:{{brand_text}}">{{firma}}</div>`
+/**
+ * Fußzeile: Kontakt, Rechtliches, Abmeldung – im hellen Marken-Ton abgesetzt.
+ *
+ * Alles hier sind ABSENDER-Daten ({{from_…}}, gepflegt am Postfach unter
+ * Konten → Absenderdaten). Nur die letzte Zeile spricht den Empfänger an
+ * ({{email}}) und verschwindet, wenn es keinen gibt. Leere Felder nehmen
+ * ihre Beschriftung und ihren Trenner mit ({{#feld}}…{{/feld}}).
+ */
+const A = 'style="color:{{brand_color}};text-decoration:none"';
+const footerHead = () =>
+  `<div style="font:600 14px/1.5 ${FONT};color:{{brand_text}}">{{from_absender}}</div>`
   + `<div style="margin-top:4px;font:400 13px/1.7 ${FONT};color:{{brand_muted}}">`
-  + `{{ansprechpartner}} · <a href="mailto:{{email}}" style="color:{{brand_color}};text-decoration:none">{{email}}</a>`
-  + ` · <a href="https://{{website}}" style="color:{{brand_color}};text-decoration:none">{{website}}</a></div>`
-  + (note ? `<div style="margin-top:12px;font:400 12px/1.6 ${FONT};color:{{brand_muted}}">${note}</div>` : '')
-  + (legal ? `<div style="margin-top:14px;font:400 11px/1.6 ${FONT};color:{{brand_muted}}">`
-    + `Sie erhalten diese Mail an {{email}}, weil Sie mit {{firma}} in Kontakt stehen.</div>` : '')
+  + `{{#from_firma}}{{from_name}}{{#from_rolle}}, {{from_rolle}}{{/from_rolle}} · {{/from_firma}}`
+  + `<a href="mailto:{{from_email}}" ${A}>{{from_email}}</a>`
+  + `{{#from_telefon}} · <a href="tel:{{from_telefon_link}}" ${A}>{{from_telefon}}</a>{{/from_telefon}}`
+  + `{{#from_website}} · <a href="{{from_website_url}}" ${A}>{{from_website}}</a>{{/from_website}}</div>`
+  + `{{#from_adresse}}<div style="margin-top:2px;font:400 12px/1.6 ${FONT};color:{{brand_muted}}">{{from_adresse}}</div>{{/from_adresse}}`;
+const footerLegal = () =>
+  `{{#email}}<div style="margin-top:14px;font:400 11px/1.6 ${FONT};color:{{brand_muted}}">`
+  + `Sie erhalten diese Mail an {{email}}, weil Sie mit {{from_absender}} in Kontakt stehen.</div>{{/email}}`;
+const noteDiv = note => `<div style="margin-top:12px;font:400 12px/1.6 ${FONT};color:{{brand_muted}}">${note}</div>`;
+/** Impressum · Datenschutz – nur die Links, die am Postfach gepflegt sind. */
+const LEGAL_LINKS = '{{#from_hat_rechtliches}}' + noteDiv(
+  `{{#from_impressum_url}}<a href="{{from_impressum_url}}" ${A}>Impressum</a>{{#from_datenschutz_url}} · {{/from_datenschutz_url}}{{/from_impressum_url}}`
+  + `{{#from_datenschutz_url}}<a href="{{from_datenschutz_url}}" ${A}>Datenschutz</a>{{/from_datenschutz_url}}`) + '{{/from_hat_rechtliches}}';
+
+const footer = ({ note = '', legal = true, rawNote = '' } = {}) =>
+  `<tr><td bgcolor="{{brand_soft}}" class="sm-pad" style="background:{{brand_soft}};border-top:1px solid {{brand_border}};padding:24px 32px;font-family:${FONT}">`
+  + footerHead()
+  + (note ? noteDiv(note) : '') + rawNote
+  + (legal ? footerLegal() : '')
   + `</td></tr>`;
+
+// ---- Altbestand: so sahen die Bausteine vor den Absenderdaten aus ---------
+// Gebraucht nur für die Migration bestehender Vorlagen und Entwürfe
+// (migrateKitHtml). Nicht mehr für neue Vorlagen verwenden.
+const LEGACY = {
+  head: `<div style="font:600 14px/1.5 ${FONT};color:{{brand_text}}">{{firma}}</div>`
+    + `<div style="margin-top:4px;font:400 13px/1.7 ${FONT};color:{{brand_muted}}">`
+    + `{{ansprechpartner}} · <a href="mailto:{{email}}" style="color:{{brand_color}};text-decoration:none">{{email}}</a>`
+    + ` · <a href="https://{{website}}" style="color:{{brand_color}};text-decoration:none">{{website}}</a></div>`,
+  legal: `<div style="margin-top:14px;font:400 11px/1.6 ${FONT};color:{{brand_muted}}">`
+    + `Sie erhalten diese Mail an {{email}}, weil Sie mit {{firma}} in Kontakt stehen.</div>`,
+  vollNote: noteDiv('Telefon {{telefon}} · <a href="https://{{website}}/impressum" style="color:{{brand_color}};text-decoration:none">Impressum</a>'
+    + ' · <a href="https://{{website}}/datenschutz" style="color:{{brand_color}};text-decoration:none">Datenschutz</a>'),
+  kontaktNote: 'sie landet direkt bei {{ansprechpartner}}.',
+  minimal: `{{firma}} · {{website}}</p>`,
+  bar: bar({ legacy: true }),
+  bandTitle: `color:{{brand_on_color}}">{{firma}}</div>`,
+  headerText: [
+    `color:{{brand_text}}">{{firma}}</span></td></tr>`,
+    `color:{{brand_text}}">{{firma}}</div><div style="margin:8px auto 0;width:40px`,
+  ],
+};
 
 // ===========================================================================
 // Die Vorlagen. Bausteine (header/body/footer) lassen sich frei kombinieren,
@@ -136,7 +179,7 @@ export const TEMPLATES = [
   // ---- Kopfzeilen ---------------------------------------------------------
   {
     name: 'Header · Farbbanner', kind: 'header', subject: '',
-    html: page(band({ title: '{{firma}}' }), { bottom: 0 }),
+    html: page(band({ title: '{{from_absender}}' }), { bottom: 0 }),
   },
   {
     name: 'Header · Logo & Claim', kind: 'header', subject: '',
@@ -146,14 +189,14 @@ export const TEMPLATES = [
     name: 'Header · Schlicht', kind: 'header', subject: '',
     html: page(
       `<tr><td class="sm-pad" style="padding:26px 32px 18px;border-bottom:1px solid {{brand_border}};font-family:${FONT}">`
-      + `<span style="font:700 19px/1.3 ${FONT};letter-spacing:-.3px;color:{{brand_text}}">{{firma}}</span></td></tr>`,
+      + `<span style="font:700 19px/1.3 ${FONT};letter-spacing:-.3px;color:{{brand_text}}">{{from_absender}}</span></td></tr>`,
       { bottom: 0 }),
   },
   {
     name: 'Header · Zentriert', kind: 'header', subject: '',
     html: page(
       `<tr><td align="center" class="sm-pad" style="padding:30px 32px 22px;font-family:${FONT}">`
-      + `<div style="font:700 21px/1.3 ${FONT};letter-spacing:-.3px;color:{{brand_text}}">{{firma}}</div>`
+      + `<div style="font:700 21px/1.3 ${FONT};letter-spacing:-.3px;color:{{brand_text}}">{{from_absender}}</div>`
       + `<div style="margin:8px auto 0;width:40px;height:3px;background:{{brand_color}};border-radius:2px;font-size:0">&nbsp;</div>`
       + `</td></tr>`, { bottom: 0 }),
   },
@@ -191,18 +234,15 @@ export const TEMPLATES = [
   {
     name: 'Footer · Minimal', kind: 'footer', subject: '',
     html: page(`<tr><td class="sm-pad" style="padding:22px 32px;border-top:1px solid {{brand_border}};font-family:${FONT}">`
-      + small('{{firma}} · {{website}}') + `</td></tr>`, { top: 0 }),
+      + small('{{from_absender}}{{#from_website}} · {{from_website}}{{/from_website}}') + `</td></tr>`, { top: 0 }),
   },
   {
     name: 'Footer · Kontakt', kind: 'footer', subject: '',
-    html: page(footer({ note: 'Fragen? Antworten Sie einfach auf diese Mail — sie landet direkt bei {{ansprechpartner}}.' }), { top: 0 }),
+    html: page(footer({ note: 'Fragen? Antworten Sie einfach auf diese Mail — sie landet direkt bei {{from_name}}.' }), { top: 0 }),
   },
   {
     name: 'Footer · Vollständig', kind: 'footer', subject: '',
-    html: page(footer({
-      note: 'Telefon {{telefon}} · <a href="https://{{website}}/impressum" style="color:{{brand_color}};text-decoration:none">Impressum</a>'
-        + ' · <a href="https://{{website}}/datenschutz" style="color:{{brand_color}};text-decoration:none">Datenschutz</a>',
-    }), { top: 0 }),
+    html: page(footer({ rawNote: LEGAL_LINKS }), { top: 0 }),
   },
 
   // ---- Vollständige Mails -------------------------------------------------
@@ -251,7 +291,7 @@ export const TEMPLATES = [
   {
     name: 'Marke · Palette', kind: 'full', subject: 'Farbmuster {{firma}}',
     html: preheader('So sieht die Marke in einer Mail aus.')
-      + page(band({ eyebrow: 'Stilprobe', title: '{{firma}}', sub: 'Alle Flächen und Töne dieser Marke in einer Mail.', big: true })
+      + page(band({ eyebrow: 'Stilprobe', title: '{{from_absender}}', sub: 'Alle Flächen und Töne dieser Marke in einer Mail.', big: true })
         + content(
           h1('Überschrift in Textfarbe')
           + lead('Vorspann in Sekundärtext — ruhiger als der Fließtext, aber gut lesbar.')
@@ -365,7 +405,7 @@ export const TEMPLATES = [
         + p('schön, dass Sie da sind. Wenn etwas unklar ist, antworten Sie einfach auf diese Mail.')
         + p('Beste Grüße<br>{{ansprechpartner}}, {{firma}}')
         + divider()
-        + small('{{firma}} · {{website}}'), '36px 32px')),
+        + small('{{from_absender}}{{#from_website}} · {{from_website}}{{/from_website}}'), '36px 32px')),
   },
   {
     name: 'Vollmail · Angebot', kind: 'full', subject: '{{angebot}} für {{name}}',
@@ -391,6 +431,44 @@ export const TEMPLATES = [
         + small('{{firma}} · {{website}} · <a href="{{link}}" style="color:{{brand_color}};text-decoration:none">abmelden</a>'), '36px 32px')),
   },
 ];
+
+// ---- Migration ------------------------------------------------------------
+// Ersetzt in bestehendem HTML genau die Stücke, die der Baukasten früher
+// erzeugt hat, durch die neuen mit Absenderdaten. Exakte Zeichenketten:
+// von Hand geänderte Stellen bleiben unangetastet. Idempotent.
+const KIT_PAIRS = [
+  [LEGACY.head, footerHead()],
+  [LEGACY.legal, footerLegal()],
+  [LEGACY.vollNote, LEGAL_LINKS],
+  [LEGACY.kontaktNote, 'sie landet direkt bei {{from_name}}.'],
+  [LEGACY.minimal, '{{from_absender}}{{#from_website}} · {{from_website}}{{/from_website}}</p>'],
+  [LEGACY.bar, bar()],
+  [LEGACY.bandTitle, 'color:{{brand_on_color}}">{{from_absender}}</div>'],
+  [LEGACY.headerText[0], 'color:{{brand_text}}">{{from_absender}}</span></td></tr>'],
+  [LEGACY.headerText[1], 'color:{{brand_text}}">{{from_absender}}</div><div style="margin:8px auto 0;width:40px'],
+];
+export function migrateKitHtml(html) {
+  if (!html || !html.includes('{{')) return html;
+  let out = html;
+  for (const [from, to] of KIT_PAIRS) if (out.includes(from)) out = out.split(from).join(to);
+  return out;
+}
+
+/**
+ * Eigene (nicht aus dem Baukasten stammende) Header/Footer, die zu einer
+ * Signatur- oder Header-Variante des Postfachs werden: dort sind Firma,
+ * Website, Telefon und die mailto-Adresse immer die eigenen Daten.
+ * {{email}} außerhalb eines mailto bleibt Empfänger.
+ */
+export function legacyToSender(html) {
+  if (!html) return html;
+  return migrateKitHtml(html)
+    .replace(/https?:\/\/\{\{\s*website\s*\}\}/g, '{{from_website_url}}')
+    .replace(/mailto:\{\{\s*email\s*\}\}("[^>]*>)\{\{\s*email\s*\}\}/g, 'mailto:{{from_email}}$1{{from_email}}')
+    .replace(/mailto:\{\{\s*email\s*\}\}/g, 'mailto:{{from_email}}')
+    .replace(/\{\{\s*(firma|website|telefon|mobil|adresse)\s*\}\}/g, '{{from_$1}}')
+    .replace(/\{\{\s*ansprechpartner\s*\}\}/g, '{{from_name}}');
+}
 
 // ---- Schreiben ------------------------------------------------------------
 if (process.argv[1] && process.argv[1].endsWith('template-kit.js')) {

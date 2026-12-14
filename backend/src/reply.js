@@ -15,9 +15,7 @@
 // (preflightDraft + sendDraft), damit für Antworten dieselben Regeln gelten
 // wie für alles andere.
 import { getAccount, getMessage, createDraft } from './db.js';
-import { QUOTE_CLASS } from './signature.js';
-
-const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+import { quoteHtml, quoteText } from './quote.js';
 
 /**
  * Zerlegt eine Adress-Kopfzeile („Max Muster" <max@x.de>, a@b.de) in Adressen.
@@ -84,7 +82,7 @@ const bracket = id => {
 
 /** „Re:" genau einmal davor – nicht „Re: Re: AW: Re:". */
 export function replySubject(subject) {
-  const base = String(subject || '').replace(/^(\s*(re|aw|antw|fwd|wg)\s*(\[\d+\])?\s*:\s*)+/i, '').trim();
+  const base = String(subject || '').replace(/^(\s*(re|aw|antw|antwort|sv|fwd|fw|wg)\s*(\[\d+\]|\(\d+\))?\s*:\s*)+/i, '').trim();
   return base ? `Re: ${base}` : 'Re:';
 }
 
@@ -118,19 +116,8 @@ export function replyRecipients(message, { replyAll = false, account = null } = 
   return { to, cc };
 }
 
-/** Zitat-Block unter die Antwort (der Teil, den Mailprogramme „>" schreiben). */
-export function quoteBlock(message) {
-  const original = message.text || message.snippet || '';
-  if (!original) return '';
-  const when = message.date ? new Date(message.date).toLocaleString('de-DE') : '';
-  const who = esc(message.from_name || message.from_email || 'unbekannt');
-  // Hülle mit Klasse: daran erkennt signature.js, wo die Signatur hingehört
-  // (über das Zitat, nicht darunter).
-  return `<div class="${QUOTE_CLASS}"><hr>`
-    + `<p style="color:#777;font-size:13px">Am ${esc(when)} schrieb ${who}:</p>`
-    + '<blockquote style="margin:12px 0;padding:8px 14px;border-left:2px solid #ccc;color:#555;white-space:pre-wrap">'
-    + `${esc(original.slice(0, 4000))}</blockquote></div>`;
-}
+/** Zitat-Block (HTML) – siehe quote.js. Bleibt exportiert für Aufrufer von früher. */
+export const quoteBlock = quoteHtml;
 
 /**
  * Legt den Antwort-Entwurf an und gibt ihn zurück.
@@ -142,7 +129,7 @@ export function quoteBlock(message) {
  */
 export function createReplyDraft(messageId, {
   html = null, text = null, subject = null, quote = true, replyAll = false, cc: extraCc = [],
-  signature_mode, signature_html,
+  signature_mode, signature_html, signature_variant, header_mode, header_variant,
 } = {}) {
   const message = getMessage(messageId);
   if (!message) throw new Error('Nachricht nicht gefunden');
@@ -170,7 +157,11 @@ export function createReplyDraft(messageId, {
   const draft = createDraft({
     account_id: message.account_id,
     subject: subject || replySubject(message.subject),
-    html: body + (quote ? quoteBlock(message) : ''),
+    // Das Zitat steht getrennt am Entwurf und kommt beim Zusammensetzen
+    // immer unter Text und Signatur (quote.js) – auch im Klartext-Teil.
+    html: body,
+    quote_html: quote ? (quoteHtml(message) || null) : null,
+    quote_text: quote ? (quoteText(message) || null) : null,
     text: text || '',
     // 'batch' mit genau einem To-Empfänger: eine Mail, cc liest mit – wie
     // 'single', aber Platzhalter wie {{name}} werden aufgelöst, weil der
@@ -183,6 +174,9 @@ export function createReplyDraft(messageId, {
     ],
     ...(signature_mode !== undefined ? { signature_mode } : {}),
     ...(signature_html !== undefined ? { signature_html } : {}),
+    ...(signature_variant !== undefined ? { signature_variant } : {}),
+    ...(header_mode !== undefined ? { header_mode } : {}),
+    ...(header_variant !== undefined ? { header_variant } : {}),
     reply_message_id: message.id,
     in_reply_to: parentId,
     refs: chain.length ? chain.join(' ') : null,

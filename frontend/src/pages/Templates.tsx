@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import { toast } from '../lib/toast';
 import { personalize } from '../lib/personalize';
+import { fillSender } from '../lib/sender';
 import { wrapPreviewHtml } from '../lib/emailShell';
 import { confirmDialog } from '../components/Dialog';
 import { resolveDefaultAccountId } from '../lib/settings';
@@ -58,6 +59,9 @@ export function Templates() {
   const set = <K extends keyof typeof emptyForm>(k: K, v: (typeof emptyForm)[K]) => setForm(f => ({ ...f, [k]: v }));
   const selectedBrand = brandId === '' ? null : brands.find(b => b.id === brandId) ?? null;
   const vars = previewVars(fields, brandPreviewVars(selectedBrand));
+  // Absender-Platzhalter ({{from_…}}) zeigt die Vorschau mit den eigenen Daten
+  // des ersten Postfachs – Bausteine sind für Signatur und Header gedacht.
+  const sampleSender = accounts[0] ?? null;
   const headerTemplates = templates.filter(t => t.kind === 'header');
   const bodyTemplates = templates.filter(t => t.kind === 'body');
   const footerTemplates = templates.filter(t => t.kind === 'footer');
@@ -122,8 +126,10 @@ export function Templates() {
           account_id: await resolveDefaultAccountId(accounts),
           subject: composedSubject,
           html: composerBody.html,
-          header_template_id: composerHeader?.id || null,
-          footer_template_id: composerFooter?.id || null,
+          // Nur ausdrücklich Gewähltes mitschicken – sonst gelten Header und
+          // Signatur des Postfachs.
+          ...(composerHeader ? { header_template_id: composerHeader.id } : {}),
+          ...(composerFooter ? { footer_template_id: composerFooter.id } : {}),
         },
       });
       if (selectedBrand) await api(`/drafts/${d.id}/apply-brand/${selectedBrand.id}`, { method: 'POST', body: {} }).catch(() => {});
@@ -353,7 +359,7 @@ export function Templates() {
               {shown.map(t => (
                 <div key={t.id} className={'tpl-card' + (form.id === t.id ? ' sel' : '')} style={{ cursor: 'default' }}>
                   <span className="tpl-thumb">
-                    <iframe tabIndex={-1} title={t.name} srcDoc={wrapPreviewHtml(personalize(t.html, vars))} sandbox="" loading="lazy" scrolling="no" />
+                    <iframe tabIndex={-1} title={t.name} srcDoc={wrapPreviewHtml(personalize(fillSender(t.html, sampleSender), vars))} sandbox="" loading="lazy" scrolling="no" />
                   </span>
                   <span className="tpl-meta">
                     <span className="title">{t.name}</span>
@@ -388,7 +394,7 @@ export function Templates() {
               : 'Beispieldaten'} · Betreff: {personalize(view === 'compose' ? composedSubject : form.subject, vars) || '(kein Betreff)'}
           </div>
           <iframe className="preview" title="Vorlagen-Vorschau" sandbox=""
-            srcDoc={wrapPreviewHtml(personalize(view === 'compose' ? composedHtml : form.html, vars)) || '<div style="display:grid;place-items:center;height:100%;font:14px sans-serif;color:#777;text-align:center;padding:24px;box-sizing:border-box">Wähle einen Body aus, um die fertige E-Mail zu sehen.</div>'} />
+            srcDoc={wrapPreviewHtml(personalize(fillSender(view === 'compose' ? composedHtml : form.html, sampleSender), vars)) || '<div style="display:grid;place-items:center;height:100%;font:14px sans-serif;color:#777;text-align:center;padding:24px;box-sizing:border-box">Wähle einen Body aus, um die fertige E-Mail zu sehen.</div>'} />
         </div>
       </aside>
     </div>

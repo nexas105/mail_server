@@ -1,14 +1,15 @@
 import nodemailer from 'nodemailer';
 import {
   getAccount, decrypt, getDraft, getRecipients,
-  setDraftStatus, setRecipientResult, logSendEvent, attachmentsForSend, composeDraftHtml, draftSignature,
+  setDraftStatus, setRecipientResult, logSendEvent, attachmentsForSend, composeDraftHtml, draftSignature, draftHeader, getTemplate,
   getCustomFieldDefaults, getAsset, listAttachments, hasSuccessfulTestSend,
   getAllSettings, setRecipientToken, ensureRelayRef, getMessage, setMessageAnswered,
   getBrand, getDefaultBrand, brandVars,
 } from './db.js';
 import { newTrackingToken, withPixel, trackingBaseUrl, opensEnabledGlobally } from './tracking.js';
 import { isPrivateHost } from './net-guard.js';
-import { fillAccountPlaceholders, insertSignature } from './signature.js';
+import { insertSignature } from './signature.js';
+import { applySections, fillSender } from './sender.js';
 import { setFlags, sentMailbox, appendMessage } from './imap.js';
 
 // Umschließt das fertige Mail-HTML mit einem mobil-optimierten Dokument:
@@ -158,9 +159,11 @@ export function fromHeader(account) {
 const SINGLE_EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
 
 // Replace {{name}}, {{email}} and any {{field}} from the vars object.
+// Bedingte Abschnitte {{#feld}}…{{/feld}} / {{^feld}}…{{/feld}} zuerst:
+// ohne Wert fällt der Abschnitt weg (siehe sender.js).
 export function personalize(str, vars) {
   if (!str) return str;
-  return str.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
+  return applySections(str, vars).replace(/\{\{\s*([\w.]+)\s*\}\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
 }
 
 // Naive HTML -> text fallback when no plain text is provided.
@@ -180,16 +183,40 @@ function htmlToText(html) {
     .replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const SIG_MARK = 'RELAYSIGNATURMARKE';
+
+/** Klartext eines Bausteins: eigene Text-Fassung, sonst aus dem HTML. */
+function blockText(block, account) {
+  if (block.text && block.text.trim()) return fillSender(block.text, account, 'text').trim();
+  return block.html ? htmlToText(fillSender(block.html, account, 'html')) : '';
+}
+
 /**
- * Text-Teil der Mail. Ohne eigenen Text wird er aus dem fertigen HTML erzeugt
- * (Signatur steckt dann schon drin). Mit eigenem Text kommt die Signatur nach
- * dem üblichen Trenner „-- " dazu – sonst fehlte sie in der Textfassung.
+ * Text-Teil der Mail: Header-Text, Inhalt, dann die Signatur nach dem
+ * üblichen Trenner „-- " – bei Antworten vor dem Zitat. Signatur und Header
+ * nehmen ihre gepflegte Klartext-Fassung (Varianten am Postfach), sonst wird
+ * sie aus dem HTML erzeugt. Ohne eigenen Text kommt der Inhalt aus dem HTML.
  */
-export function composeDraftText(draft, composed, toText = htmlToText) {
-  if (!String(draft.text || '').trim()) return toText(composed);
-  const sig = draftSignature(draft).html;
-  const sigText = sig ? htmlToText(sig) : '';
-  return sigText ? `${draft.text}\n\n-- \n${sigText}` : draft.text;
+export function composeDraftText(draft, _composed, toText = htmlToText) {
+  const account = draft?.account_id ? getAccount(draft.account_id) : null;
+  const sig = draftSignature(draft);
+  const head = draftHeader(draft);
+  const sigText = sig.html || sig.text ? blockText(sig, account) : '';
+  const headText = head.html || head.text ? blockText(head, account) : '';
+  let body;
+  if (String(draft.text || '').trim()) {
+    body = sigText ? `${draft.text}\n\n-- \n${sigText}` : draft.text;
+  } else {
+    // Marke an die Stelle der Signatur setzen, Text erzeugen, Marke ersetzen –
+    // so landet die Signatur auch bei Antworten über dem Zitat.
+    const marked = insertSignature(fillSender(draft.html || '', account, 'html'), sigText ? `<p>${SIG_MARK}</p>` : '');
+    body = toText(marked).replace(new RegExp(`(?:>\\s*)?${SIG_MARK}`), `-- \n${sigText}`);
+  }
+  const footerHtml = draft.footer_html || (draft.footer_template_id ? getTemplate(draft.footer_template_id)?.html : '') || '';
+  const footText = footerHtml ? htmlToText(fillSender(footerHtml, account, 'html')) : '';
+  // Antworten: Zitat ganz unten, Zeilen mit „> ".
+  const quote = draft.quote_text || (draft.quote_html ? htmlToQuotedText(draft.quote_html) : '');
+  return [headText, body, footText, quote].filter(x => x && x.trim()).join('\n\n');
 }
 
 // Wie htmlToText, aber Zitatblöcke bekommen ihr „> ". Getrennt gehalten, weil
@@ -225,29 +252,36 @@ export function renderPreview(draftId, recipientId = null) {
     to: r ? (r.name ? `${r.name} <${r.email}>` : r.email) : '(kein Empfänger)',
     mode: draft.mode,
     signature: draftSignature(draft).source,
+    header: draftHeader(draft).source,
   };
 }
 
 /**
- * Vorschau einer Signatur ohne Entwurf: so, wie sie unter einer kurzen
- * Beispiel-Mail beim Empfänger aussieht (Konto-Platzhalter, Marke und
- * Standardwerte aufgelöst). Für Oberfläche und MCP (get/set/preview_signature).
+ * Vorschau einer Signatur- oder Header-Variante ohne Entwurf: so, wie sie in
+ * einer kurzen Beispiel-Mail beim Empfänger aussieht (Absenderdaten des
+ * Postfachs, Marke und Standardwerte aufgelöst). Für Oberfläche und MCP.
+ * @param {object} account  Konto (darf ungespeicherte Formularwerte tragen)
+ * @param {string|{html?:string,text?:string}} block  HTML oder {html, text}
  */
-export function renderSignaturePreview(account, signatureHtml, { brandId, recipient } = {}) {
+export function renderSignaturePreview(account, block, { brandId, recipient, kind = 'signature' } = {}) {
+  const b = typeof block === 'string' ? { html: block, text: '' } : { html: block?.html || '', text: block?.text || '' };
   const brand = brandId ? getBrand(brandId) : getDefaultBrand();
   const vars = {
     ...getCustomFieldDefaults(), ...brandVars(brand),
     name: recipient?.name || 'Max Mustermann', email: recipient?.email || 'max@example.com',
   };
-  const sig = fillAccountPlaceholders(signatureHtml, account);
-  const sample = '<p>Hallo {{name}},</p>\n<p>das ist eine Beispiel-Mail, damit du siehst, wie die Signatur unter dem Text sitzt.</p>';
-  const mail = personalize(insertSignature(sample, sig), vars);
-  const only = personalize(sig, vars);
+  const filled = fillSender(b.html, account, 'html');
+  const sample = '<p>Hallo {{name}},</p>\n<p>das ist eine Beispiel-Mail, damit du siehst, wie '
+    + (kind === 'header' ? 'der Header über dem Text sitzt.' : 'die Signatur unter dem Text sitzt.') + '</p>';
+  const mail = personalize(kind === 'header' ? (filled ? filled + '\n' : '') + sample : insertSignature(sample, filled), vars);
+  const only = personalize(filled, vars);
+  const text = personalize(b.text.trim() ? fillSender(b.text, account, 'text').trim() : htmlToText(only), vars);
   return {
     html: only,
     mail_html: mail,
-    text: htmlToText(only),
-    unresolved: unresolvedKeys(only),
+    text,
+    text_source: b.text.trim() ? 'eigene' : 'aus HTML',
+    unresolved: unresolvedKeys(only + '\n' + text),
   };
 }
 
