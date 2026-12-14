@@ -30,6 +30,17 @@ export const PROFILE_FIELDS = [
   { key: 'datenschutz_url', label: 'Datenschutz (Link)' },
 ];
 
+/**
+ * Felder der Marke (Konten → Marke), die als Rückfall für leere eigene Angaben
+ * dienen: Firma, Website usw. aus „Marken" müssen nicht doppelt gepflegt werden.
+ */
+export const BRAND_SENDER_KEYS = ['firma', 'website', 'telefon', 'mobil', 'adresse', 'impressum_url', 'datenschutz_url'];
+export function brandProfile(vars) {
+  const out = {};
+  for (const k of BRAND_SENDER_KEYS) if (vars?.[k] && String(vars[k]).trim()) out[k] = String(vars[k]);
+  return out;
+}
+
 /** Höchstens so viele Varianten je Art (Signatur / Header) und Postfach. */
 export const MAX_VARIANTS = 3;
 
@@ -72,7 +83,8 @@ const bareHost = u => u.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
  *   from_hat_rechtliches  gesetzt, wenn Impressum oder Datenschutz verlinkt ist
  */
 export function senderVars(account) {
-  const p = normalizeProfile(account?.profile);
+  // Firmendaten der Marke des Postfachs füllen leere eigene Felder (eigene Angaben gewinnen).
+  const p = { ...normalizeProfile(account?.brand_profile), ...normalizeProfile(account?.profile) };
   const out = {};
   for (const [k, v] of Object.entries(p)) out['from_' + k] = v;
   out.from_name = p.name || account?.from_name || account?.name || '';
@@ -136,6 +148,23 @@ export function fillSender(str, account, mode = 'html') {
     .replace(/\{\{\s*([\w.]+)\s*\}\}/g, (m, k) => (isSenderKey(k) ? fmt(values[k] ?? '') : m));
 }
 
+/**
+ * Wo eine Signatur sitzt:
+ *   inline  direkt unter dem eigenen Text (bei Antworten über dem Zitat),
+ *           in der Hülle div.relay-signature – für normale Signaturen.
+ *   footer  als Fußzeile in voller Breite ganz unten in der Mail, auf
+ *           derselben Ebene wie der Header – für Layout-Bausteine (Tabelle
+ *           mit 100 % Breite und zentrierter Karte), die im Textfluss
+ *           eingerückt bzw. falsch ausgerichtet wären.
+ * Header sitzen immer oben in voller Breite.
+ */
+export const POSITIONS = ['inline', 'footer'];
+
+/** Layout-Baustein? (Tabelle mit 100 % Breite → Fußzeile in voller Breite) */
+export function detectPosition(html) {
+  return /<table\b[^>]*(?:\bwidth\s*=\s*["']?100%|width\s*:\s*100%)/i.test(String(html || '')) ? 'footer' : 'inline';
+}
+
 /** Varianten-Liste eines Kontos lesen und säubern (max. 3, Slots 1–3 eindeutig). */
 export function normalizeVariants(list) {
   let arr = list;
@@ -156,6 +185,8 @@ export function normalizeVariants(list) {
       name: String(v.name || '').trim().slice(0, 80) || `Variante ${slot}`,
       html: String(v.html || ''),
       text: String(v.text || ''),
+      // Ohne ausdrückliche Angabe am HTML erkennen; gespeichert wird sie dann explizit.
+      position: POSITIONS.includes(v.position) ? v.position : detectPosition(v.html),
     });
     if (out.length >= MAX_VARIANTS) break;
   }
@@ -211,15 +242,85 @@ export const SIGNATURE_STARTERS = [
       + '{{#from_impressum_url}}\nImpressum: {{from_impressum_url}}{{/from_impressum_url}}'
       + '{{#from_datenschutz_url}}\nDatenschutz: {{from_datenschutz_url}}{{/from_datenschutz_url}}',
   },
+  {
+    // Visitenkarte: Logo der Marke (sonst Firmenname) links, farbige Trennlinie,
+    // rechts die Angaben. Unter dem Text, feste Breite – wirkt auch in Outlook.
+    key: 'visitenkarte', name: 'Visitenkarte mit Logo',
+    html: `<table cellpadding="0" cellspacing="0" border="0" role="presentation" style="margin-top:16px;font-family:${FONT};font-size:13px;line-height:1.55;color:#333">`
+      + `<tr>`
+      + `<td valign="top" style="padding:2px 16px 2px 0">`
+      + `{{#brand_logo}}<img src="{{brand_logo}}" alt="{{from_absender}}" width="72" style="display:block;width:72px;max-width:72px;height:auto;border:0">{{/brand_logo}}`
+      + `{{^brand_logo}}<div style="width:72px;font-size:15px;font-weight:700;line-height:1.25;color:{{brand_color}}">{{from_absender}}</div>{{/brand_logo}}`
+      + `</td>`
+      + `<td width="3" style="width:3px;background:{{brand_color}};font-size:0;line-height:0" bgcolor="{{brand_color}}">&nbsp;</td>`
+      + `<td valign="top" style="padding:0 0 0 16px">`
+      + `<div style="font-size:15px;font-weight:700;color:#111">{{from_name}}</div>`
+      + `{{#from_rolle}}<div style="color:#666">{{from_rolle}}</div>{{/from_rolle}}`
+      + `{{#from_firma}}<div style="color:#666">{{from_firma}}</div>{{/from_firma}}`
+      + `<div style="padding-top:6px">`
+      + `{{#from_telefon}}<span style="color:{{brand_color}};font-weight:700">T</span>&nbsp;<a href="tel:{{from_telefon_link}}" style="${LINK}">{{from_telefon}}</a><br>{{/from_telefon}}`
+      + `{{#from_mobil}}<span style="color:{{brand_color}};font-weight:700">M</span>&nbsp;<a href="tel:{{from_mobil_link}}" style="${LINK}">{{from_mobil}}</a><br>{{/from_mobil}}`
+      + `<span style="color:{{brand_color}};font-weight:700">E</span>&nbsp;<a href="mailto:{{from_email}}" style="${LINK}">{{from_email}}</a>`
+      + `{{#from_website}}<br><span style="color:{{brand_color}};font-weight:700">W</span>&nbsp;<a href="{{from_website_url}}" style="${LINK}">{{from_website}}</a>{{/from_website}}`
+      + `</div>`
+      + `{{#from_adresse}}<div style="padding-top:6px;font-size:12px;color:#888">{{from_adresse}}</div>{{/from_adresse}}`
+      + `</td></tr></table>`,
+    text: '{{from_name}}{{#from_rolle}}\n{{from_rolle}}{{/from_rolle}}{{#from_firma}}\n{{from_firma}}{{/from_firma}}\n'
+      + '{{#from_telefon}}\nT {{from_telefon}}{{/from_telefon}}{{#from_mobil}}\nM {{from_mobil}}{{/from_mobil}}'
+      + '\nE {{from_email}}{{#from_website}}\nW {{from_website}}{{/from_website}}{{#from_adresse}}\n\n{{from_adresse}}{{/from_adresse}}',
+  },
+  {
+    // Eine Zeile, dezent – für kurze Antworten und Folge-Mails.
+    key: 'einzeilig', name: 'Minimal einzeilig',
+    html: `<table cellpadding="0" cellspacing="0" border="0" role="presentation" style="margin-top:14px;font-family:${FONT};font-size:12px;line-height:1.5;color:#777">`
+      + `<tr><td style="padding-top:8px;border-top:1px solid #e5e7eb">`
+      + `<strong style="color:#333">{{from_name}}</strong>{{#from_firma}} · {{from_firma}}{{/from_firma}}`
+      + `{{#from_telefon}} · <a href="tel:{{from_telefon_link}}" style="color:#777;text-decoration:none">{{from_telefon}}</a>{{/from_telefon}}`
+      + `{{#from_website}} · <a href="{{from_website_url}}" style="color:{{brand_color}};text-decoration:none">{{from_website}}</a>{{/from_website}}`
+      + `</td></tr></table>`,
+    text: '{{from_name}}{{#from_firma}} · {{from_firma}}{{/from_firma}}{{#from_telefon}} · {{from_telefon}}{{/from_telefon}}{{#from_website}} · {{from_website}}{{/from_website}}',
+  },
 ];
 
 /** Startpunkte für Header. */
 export const HEADER_STARTERS = [
   {
-    key: 'schlicht', name: 'Schlicht',
+    key: 'schlicht', name: 'Textzeile',
     html: `<div style="padding:0 0 14px;margin:0 0 18px;border-bottom:1px solid #e5e7eb;font-family:${FONT}">`
       + `<strong style="font-size:17px;color:#111">{{from_absender}}</strong>`
       + `{{#from_website}}<span style="float:right;font-size:12px;line-height:24px"><a href="{{from_website_url}}" style="color:#777;text-decoration:none">{{from_website}}</a></span>{{/from_website}}</div>`,
     text: '{{from_absender}}{{#from_website}} · {{from_website}}{{/from_website}}',
+  },
+  {
+    // Logo der Marke links (sonst Firmenname), Website rechts, feine Linie in
+    // Markenfarbe darunter. Volle Breite, Inhalt 600 px zentriert.
+    key: 'logo_links', name: 'Logo links, schlicht',
+    html: `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="width:100%">`
+      + `<tr><td align="center" style="padding:20px 12px 0">`
+      + `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="600" class="sm-full" style="width:600px;max-width:600px;border-bottom:2px solid {{brand_color}}">`
+      + `<tr>`
+      + `<td align="left" valign="middle" style="padding:0 0 14px;font-family:${FONT}">`
+      + `{{#brand_logo}}<img src="{{brand_logo}}" alt="{{from_absender}}" height="40" style="display:block;max-height:40px;width:auto;max-width:220px;border:0">{{/brand_logo}}`
+      + `{{^brand_logo}}<span style="font-size:20px;font-weight:700;color:{{brand_text}}">{{from_absender}}</span>{{/brand_logo}}`
+      + `</td>`
+      + `{{#from_website}}<td align="right" valign="middle" style="padding:0 0 14px;font-family:${FONT};font-size:12px">`
+      + `<a href="{{from_website_url}}" style="color:{{brand_muted}};text-decoration:none">{{from_website}}</a></td>{{/from_website}}`
+      + `</tr></table>`
+      + `</td></tr></table>`,
+    text: '{{from_absender}}{{#from_website}} · {{from_website}}{{/from_website}}',
+  },
+  {
+    // Farbband über die volle Breite mit Firmenname und Untertitel.
+    key: 'farbband', name: 'Farbband mit Firmenname',
+    html: `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" bgcolor="{{brand_color}}" style="width:100%;background:{{brand_color}}">`
+      + `<tr><td align="center" style="padding:22px 12px">`
+      + `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="600" class="sm-full" style="width:600px;max-width:600px">`
+      + `<tr><td align="left" style="font-family:${FONT}">`
+      + `<div style="font-size:22px;font-weight:700;letter-spacing:-.2px;color:{{brand_on_color}}">{{from_absender}}</div>`
+      + `{{#from_firma}}{{#from_rolle}}<div style="padding-top:2px;font-size:13px;color:{{brand_on_color}};opacity:.85">{{from_name}} · {{from_rolle}}</div>{{/from_rolle}}{{/from_firma}}`
+      + `{{^from_rolle}}{{#from_website}}<div style="padding-top:2px;font-size:13px;color:{{brand_on_color}};opacity:.85">{{from_website}}</div>{{/from_website}}{{/from_rolle}}`
+      + `</td></tr></table>`
+      + `</td></tr></table>`,
+    text: '{{from_absender}}{{#from_firma}}{{#from_rolle}}\n{{from_name}} · {{from_rolle}}{{/from_rolle}}{{/from_firma}}',
   },
 ];

@@ -1481,3 +1481,70 @@ code.guide-tool {
 .sig-text { margin: 0; padding: 12px 14px; min-height: 120px; white-space: pre-wrap; font-size: 13px; background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; }
 .sig-inline { margin-top: 10px; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: #fff; }
 .sig-inline iframe { display: block; width: 100%; height: 140px; border: 0; }
+
+/* Entwurf: kompakte Zeile „Header · Signatur" */
+.blocks-card { padding-block: 12px; }
+.blocks-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.blocks-pick { display: flex; flex-direction: column; gap: 4px; min-width: 130px; flex: 1 1 140px; margin: 0; }
+.blocks-pick > span { font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.blocks-pick select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.blocks-sep { display: none; }
+.blocks-row { gap: 8px; flex-wrap: nowrap; }
+@media (max-width: 720px) { .blocks-row { flex-wrap: wrap; } }
+
+/* Konten: Übersicht je Postfach in der Liste */
+.acct-summary { display: grid; gap: 2px; margin: 8px 0 0; font-size: 11.5px; }
+.acct-summary div { display: flex; gap: 6px; min-width: 0; }
+.acct-summary dt { flex: 0 0 62px; color: var(--muted); }
+.acct-summary dd { margin: 0; min-width: 0; }
+.acct-summary dd::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: 1px; background: var(--border-strong); }
+.acct-summary .ok dd::before { background: var(--green); }
+.acct-summary .warn dd { color: var(--amber); }
+.acct-summary .warn dd::before { background: var(--amber); }
+.acct-summary .off dd { color: var(--muted); }
+
+/* Konten: Absender & Signatur – Schritte links, Beispiel-Mail rechts */
+/* Beim Bearbeiten von Absender & Signatur rückt die Kontenliste schmal zur Seite. */
+@media (min-width: 1080px) { .acct-grid.wide { grid-template-columns: minmax(0, 230px) minmax(0, 1fr); } }
+.acct-grid.wide .acct-caps, .acct-grid.wide .acct-summary, .acct-grid.wide .acct-mail { display: none; }
+.acct-grid.wide .acct-row { padding: 9px 12px; }
+.acct-detail { container-type: inline-size; }
+.identity-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; }
+@container (min-width: 980px) { .identity-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 480px); } }
+.identity-step { padding: 4px 0 18px; }
+.identity-step + .identity-step { padding-top: 18px; border-top: 1px solid var(--border); }
+.identity-step h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; font-size: 15px; }
+.identity-step > p { margin: 0 0 12px; max-width: 70ch; }
+.step-dot { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 12px; font-weight: 700; }
+.identity-empty { padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: 9px; }
+.variant-edit { display: grid; gap: 4px; }
+.variant-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel2); }
+.variant-badge { margin-left: 6px; padding: 0 6px; font-size: 10px; }
+.identity-preview { position: sticky; top: 16px; min-width: 0; }
+.identity-preview iframe.identity-frame { height: 560px; }
+.identity-text { max-height: 560px; overflow: auto; }
+@container (max-width: 979px) { .identity-preview { position: static; } }
+.variant-toggles { margin-top: 2px; }
+
+/* Vorlagen */
+.tpl-page { max-width: 1400px; }
+.tpl-lookas { gap: 6px; flex-wrap: nowrap; }
+.tpl-intro { margin: -6px 0 14px; max-width: 80ch; }
+.tpl-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (min-width: 1200px) { .tpl-editor { grid-template-columns: minmax(0, 1fr) minmax(0, 480px); } }
+.tpl-editor-preview iframe.preview { height: 520px; }
+.blocks-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+.block-thumb { height: 170px; }
+.block-thumb iframe { width: 200%; height: 200%; transform: scale(.5); }
+.blocks-group + .blocks-group { margin-top: 18px; }
+.blocks-group-title { margin-bottom: 2px; }
+.apply-panel { border-color: var(--accent); box-shadow: 0 0 0 2px var(--ring); }
+.apply-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto auto; gap: 12px; }
+.apply-row select { width: 100%; }
+@media (max-width: 900px) { .apply-row { grid-template-columns: 1fr; } }
+.advanced-card { padding-block: 10px; }
+.variant-edit > .btn, .variant-toggles .btn { justify-self: start; width: auto; }
+.acct-summary dd .brand-dot { display: inline-block; width: 7px; height: 7px; margin-right: 5px; vertical-align: 0; }
+.acct-summary .has-brand dd::before { display: none; }
+.brand-pick { margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel2); }
+.brand-pick .acct-field select { max-width: 360px; }

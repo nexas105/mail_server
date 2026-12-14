@@ -132,7 +132,7 @@ export function Dashboard() {
         <div className="section-heading"><h2>Verwalten</h2></div>
         <nav className="manage-links" aria-label="Verwaltung">
           <Link to={ROUTES.manage.contacts}><Icon name="users" size={17} /><span><strong>Kontakte</strong><small>Adressbuch und Listen</small></span><Icon name="chevronRight" size={14} /></Link>
-          <Link to={ROUTES.email.templates}><Icon name="template" size={17} /><span><strong>Vorlagen</strong><small>Header, Body und Footer</small></span><Icon name="chevronRight" size={14} /></Link>
+          <Link to={ROUTES.email.templates}><Icon name="template" size={17} /><span><strong>Vorlagen</strong><small>Mail-Vorlagen, Signatur &amp; Header</small></span><Icon name="chevronRight" size={14} /></Link>
           <Link to={ROUTES.manage.brands}><Icon name="sparkle" size={17} /><span><strong>Marken</strong><small>Farben und Absenderprofile</small></span><Icon name="chevronRight" size={14} /></Link>
           <Link to={ROUTES.manage.accounts}><Icon name="server" size={17} /><span><strong>Konten</strong><small>SMTP, IMAP und CardDAV</small></span><Icon name="chevronRight" size={14} /></Link>
         </nav>

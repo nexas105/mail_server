@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process';
 import makeWASocket, {
   useMultiFileAuthState, makeCacheableSignalKeyStore, fetchLatestBaileysVersion,
   DisconnectReason, Browsers, downloadMediaMessage, jidNormalizedUser, isJidGroup,
-} from '@whiskeysockets/baileys';
+} from 'baileys';
 import pino from 'pino';
 import qrcode from 'qrcode-generator';
 import * as db from './db.js';
@@ -141,9 +141,11 @@ function releaseLock(session) {
 /* -------------------------------------------------- Auth-Zustand mit Netz */
 
 /**
- * useMultiFileAuthState schreibt mit einfachem writeFile. Ein SIGKILL mitten im
- * Schreiben kappt creds.json und die Kopplung ist weg. Deshalb: nach jedem
- * erfolgreichen Verbinden eine Sicherungskopie, und beim Start notfalls zurück.
+ * Seit Baileys 7.1 schreibt useMultiFileAuthState selbst atomar (tmp + rename)
+ * und hält creds.json.bak vor. Unsere Sicherung nach jedem erfolgreichen
+ * Verbinden bleibt trotzdem: sie stammt garantiert aus einem funktionierenden
+ * Zustand, und Sitzungen aus älteren Versionen haben noch keine .bak.
+ * Dateiformat und -namen sind seit 6.x gleich – bestehende Kopplungen laufen weiter.
  */
 async function loadAuthState(dir) {
   const creds = path.join(dir, 'creds.json');
@@ -626,7 +628,11 @@ export async function startSession(id, { method = 'qr', phone = null } = {}) {
       syncFullHistory: !!account.sync_full_history && !!state.creds?.me,
       generateHighQualityLinkPreview: false,
       shouldSyncHistoryMessage: () => true,
-      getMessage: async key => db.getWaRawMessage(id, key.remoteJid, key.id),
+      // Ab Baileys 7.2 nur noch Rückfall für Wiederholungs-Anfragen zu Nachrichten,
+      // die Baileys selbst nicht kennt. Gespeichert ist nur Eigenes (from_me) –
+      // für fremde Schlüssel nichts liefern, sonst ginge bei gleicher id die
+      // falsche Nachricht raus (Vorgabe aus der 7.2-Migration: fromMe muss passen).
+      getMessage: async key => (key.fromMe === false ? undefined : db.getWaRawMessage(id, key.remoteJid, key.id)),
     });
     session.sock = sock;
     session.authDir = authDir;
@@ -901,6 +907,8 @@ function wireEvents(session, sock, authDir) {
   sock.ev.on('lid-mapping.update', guard(({ lid, pn }) => learnMapping(session, lid, pn, 'mapping')));
 
   // Jemand hat seine Nummer freigegeben – die direkteste Zuordnung überhaupt.
+  // Baileys 7.x meldet das inzwischen über lid-mapping.update (oben); das
+  // Ereignis hier bleibt für ältere Versionen, schadet aber nicht.
   sock.ev.on('chats.phoneNumberShare', guard(({ lid, jid }) => learnMapping(session, lid, jid, 'share')));
 
   sock.ev.on('contacts.update', guard(updates => {

@@ -1,15 +1,16 @@
 import nodemailer from 'nodemailer';
 import {
   getAccount, decrypt, getDraft, getRecipients,
-  setDraftStatus, setRecipientResult, logSendEvent, attachmentsForSend, composeDraftHtml, draftSignature, draftHeader, getTemplate,
+  setDraftStatus, setRecipientResult, logSendEvent, attachmentsForSend, composeDraftHtml, draftSignature, draftHeader, legacyFooterHtml,
   getCustomFieldDefaults, getAsset, listAttachments, hasSuccessfulTestSend,
   getAllSettings, setRecipientToken, ensureRelayRef, getMessage, setMessageAnswered,
-  getBrand, getDefaultBrand, brandVars,
+  getBrand, brandVars, resolveDraftBrand, senderAccount,
 } from './db.js';
 import { newTrackingToken, withPixel, trackingBaseUrl, opensEnabledGlobally } from './tracking.js';
 import { isPrivateHost } from './net-guard.js';
-import { insertSignature } from './signature.js';
-import { applySections, fillSender } from './sender.js';
+import { insertSignature, composeMail } from './signature.js';
+import { quoteHtml, quoteText } from './quote.js';
+import { applySections, fillSender, detectPosition } from './sender.js';
 import { setFlags, sentMailbox, appendMessage } from './imap.js';
 
 // Umschließt das fertige Mail-HTML mit einem mobil-optimierten Dokument:
@@ -193,14 +194,18 @@ function blockText(block, account) {
 
 /**
  * Text-Teil der Mail: Header-Text, Inhalt, dann die Signatur nach dem
- * üblichen Trenner „-- " – bei Antworten vor dem Zitat. Signatur und Header
- * nehmen ihre gepflegte Klartext-Fassung (Varianten am Postfach), sonst wird
- * sie aus dem HTML erzeugt. Ohne eigenen Text kommt der Inhalt aus dem HTML.
+ * üblichen Trenner „-- " – bei Antworten vor dem Zitat. Im Klartext gibt es
+ * keine „volle Breite": auch eine Fußzeilen-Signatur (position footer) steht
+ * hier wie in jedem Mailprogramm unter dem Text und über dem Zitat. Signatur
+ * und Header nehmen ihre gepflegte Klartext-Fassung, sonst wird sie aus dem
+ * HTML erzeugt. Ohne eigenen Text kommt der Inhalt aus dem HTML. Eine alte
+ * Fußzeile gilt – wie im HTML – nur, wenn keine Signatur gilt.
  */
-export function composeDraftText(draft, _composed, toText = htmlToText) {
-  const account = draft?.account_id ? getAccount(draft.account_id) : null;
-  const sig = draftSignature(draft);
-  const head = draftHeader(draft);
+export function composeDraftText(draft, _composed, toText = htmlToText, rawAccount = draft?.account_id ? getAccount(draft.account_id) : null) {
+  const sig = draftSignature(draft, rawAccount);
+  const head = draftHeader(draft, rawAccount);
+  // Absenderwerte mit den Firmendaten der Marke als Rückfall – wie im HTML.
+  const account = senderAccount(rawAccount, resolveDraftBrand(draft, rawAccount));
   const sigText = sig.html || sig.text ? blockText(sig, account) : '';
   const headText = head.html || head.text ? blockText(head, account) : '';
   let body;
@@ -212,7 +217,7 @@ export function composeDraftText(draft, _composed, toText = htmlToText) {
     const marked = insertSignature(fillSender(draft.html || '', account, 'html'), sigText ? `<p>${SIG_MARK}</p>` : '');
     body = toText(marked).replace(new RegExp(`(?:>\\s*)?${SIG_MARK}`), `-- \n${sigText}`);
   }
-  const footerHtml = draft.footer_html || (draft.footer_template_id ? getTemplate(draft.footer_template_id)?.html : '') || '';
+  const footerHtml = sigText ? '' : legacyFooterHtml(draft);
   const footText = footerHtml ? htmlToText(fillSender(footerHtml, account, 'html')) : '';
   // Antworten: Zitat ganz unten, Zeilen mit „> ".
   const quote = draft.quote_text || (draft.quote_html ? htmlToQuotedText(draft.quote_html) : '');
@@ -265,15 +270,19 @@ export function renderPreview(draftId, recipientId = null) {
  */
 export function renderSignaturePreview(account, block, { brandId, recipient, kind = 'signature' } = {}) {
   const b = typeof block === 'string' ? { html: block, text: '' } : { html: block?.html || '', text: block?.text || '' };
-  const brand = brandId ? getBrand(brandId) : getDefaultBrand();
+  const brand = brandId ? getBrand(brandId) : resolveDraftBrand({}, account);
+  account = senderAccount(account, brand);
   const vars = {
     ...getCustomFieldDefaults(), ...brandVars(brand),
     name: recipient?.name || 'Max Mustermann', email: recipient?.email || 'max@example.com',
   };
   const filled = fillSender(b.html, account, 'html');
   const sample = '<p>Hallo {{name}},</p>\n<p>das ist eine Beispiel-Mail, damit du siehst, wie '
-    + (kind === 'header' ? 'der Header über dem Text sitzt.' : 'die Signatur unter dem Text sitzt.') + '</p>';
-  const mail = personalize(kind === 'header' ? (filled ? filled + '\n' : '') + sample : insertSignature(sample, filled), vars);
+    + (kind === 'header' ? 'der Header über dem Text sitzt.' : 'die Signatur in der Mail sitzt.') + '</p>';
+  const position = block?.position || detectPosition(b.html);
+  const mail = personalize(kind === 'header'
+    ? composeMail({ header: filled, body: sample })
+    : composeMail({ body: sample, signature: { html: filled, position } }), vars);
   const only = personalize(filled, vars);
   const text = personalize(b.text.trim() ? fillSender(b.text, account, 'text').trim() : htmlToText(only), vars);
   return {
@@ -282,13 +291,58 @@ export function renderSignaturePreview(account, block, { brandId, recipient, kin
     text,
     text_source: b.text.trim() ? 'eigene' : 'aus HTML',
     unresolved: unresolvedKeys(only + '\n' + text),
+    position: kind === 'header' ? 'header' : position,
   };
 }
 
+const SAMPLE_BODY = '<p>Hallo {{name}},</p>\n<p>vielen Dank für Ihre Nachricht. Das hier ist eine Beispiel-Mail: '
+  + 'So sehen Header und Signatur dieses Postfachs beim Empfänger aus.</p>\n<p>Viele Grüße</p>';
+const SAMPLE_QUOTE = {
+  from_name: 'Max Mustermann', from_email: 'max@example.com', date: '2026-12-10T15:07:00Z',
+  text: 'Hallo,\nkönnen Sie mir bitte ein Angebot schicken?\n\nDanke und Grüße\nMax',
+};
+
+/**
+ * Vorschau einer ganzen Beispiel-Mail mit Header und Signatur – über genau
+ * denselben Weg wie ein echter Entwurf (composeDraftHtml/composeDraftText),
+ * nur mit ungespeicherten Formularwerten. reply=true zeigt sie als Antwort
+ * (mit Zitat, ohne Standard-Header).
+ * @param {object} account  Konto inkl. ungespeicherter Werte (profile, …)
+ * @param {{header?: {html,text}|null, signature?: {html,text,position}|null, reply?: boolean}} opts
+ */
+export function renderSenderPreview(account, { header = null, signature = null, reply = false, brandId, recipient } = {}) {
+  const variant = v => (v && (v.html || v.text) ? [{ slot: 1, name: 'Vorschau', html: String(v.html || ''), text: String(v.text || ''), position: v.position }] : []);
+  const acc = {
+    ...account,
+    headers: variant(header), header_default: header ? 1 : null,
+    signatures: variant(signature), signature_default: signature ? 1 : null,
+    signature_new: 1, signature_reply: 1,
+  };
+  const draft = {
+    html: SAMPLE_BODY, text: '',
+    reply_message_id: reply ? -1 : null,
+    quote_html: reply ? quoteHtml(SAMPLE_QUOTE) : null,
+    quote_text: reply ? quoteText(SAMPLE_QUOTE) : null,
+  };
+  if (brandId !== undefined) draft.brand_id = brandId;
+  const vars = {
+    ...getCustomFieldDefaults(), ...draftVarsOfWith(draft, acc),
+    name: recipient?.name || 'Max Mustermann', email: recipient?.email || 'max@example.com',
+  };
+  const composed = composeDraftHtml(draft, acc);
+  const html = personalize(composed, vars);
+  const text = personalize(composeDraftText(draft, composed, htmlToText, acc), vars);
+  return { html, text, subject: reply ? 'Re: Anfrage' : 'Beispiel', unresolved: unresolvedKeys(html + '\n' + text) };
+}
+
 // Entwurfs-Ebene: Variablen, die für den ganzen Entwurf (Kampagne) gelten.
+const draftVarsOfWith = (draft, account) => brandVars(resolveDraftBrand(draft, account));
+
+// Marke (Farben, Logo, Firmendaten) zuerst, eigene Werte des Entwurfs gewinnen.
 export function draftVarsOf(draft) {
-  if (!draft?.vars) return {};
-  try { return JSON.parse(draft.vars); } catch { return {}; }
+  let own = {};
+  if (draft?.vars) { try { own = JSON.parse(draft.vars) || {}; } catch { own = {}; } }
+  return { ...brandVars(resolveDraftBrand(draft)), ...own };
 }
 
 // Personalisierungs-Variablen mit Vorrang:

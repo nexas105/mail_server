@@ -3,7 +3,7 @@
 // Signatur unter den Text, das Zitat einer Antwort immer darunter). Ändert
 // sich die Logik dort, hier nachziehen.
 import type { Account, Variant } from './types';
-import { fillSender } from './sender';
+import { fillSender, detectPosition, type Position } from './sender';
 
 export const SIGNATURE_CLASS = 'relay-signature';
 export const QUOTE_CLASS = 'relay-quote';
@@ -30,13 +30,15 @@ export function hasContent(html: string | null | undefined): boolean {
   return html.replace(/<[^>]+>/g, '').replace(/&nbsp;|\s/g, '').length > 0;
 }
 
-type Resolved = { html: string; text: string; source: 'account' | 'variant' | 'custom' | null; variant: number | null; name?: string };
-const NONE: Resolved = { html: '', text: '', source: null, variant: null };
+export type Resolved = { html: string; text: string; source: 'account' | 'variant' | 'custom' | null; variant: number | null; name?: string; position: Position };
+const NONE: Resolved = { html: '', text: '', source: null, variant: null, position: 'inline' };
 
 const bySlot = (list: Variant[] | undefined, slot: number | null | undefined) =>
   slot == null ? null : (list ?? []).find(v => v.slot === Number(slot)) ?? null;
 const fromVariant = (v: Variant | null, source: Resolved['source']): Resolved =>
-  v && (hasContent(v.html) || v.text.trim()) ? { html: v.html, text: v.text, source, variant: v.slot, name: v.name } : NONE;
+  v && (hasContent(v.html) || v.text.trim())
+    ? { html: v.html, text: v.text, source, variant: v.slot, name: v.name, position: v.position ?? detectPosition(v.html) }
+    : NONE;
 
 export function resolveSignature(
   draft: { signature_mode?: string | null; signature_html?: string | null; signature_variant?: number | null; reply_message_id?: number | null; in_reply_to?: string | null },
@@ -45,7 +47,9 @@ export function resolveSignature(
   const mode = draft.signature_mode || 'auto';
   if (mode === 'none') return NONE;
   if (mode === 'custom') {
-    return hasContent(draft.signature_html) ? { html: draft.signature_html!, text: '', source: 'custom', variant: null } : NONE;
+    return hasContent(draft.signature_html)
+      ? { ...NONE, html: draft.signature_html!, source: 'custom', position: detectPosition(draft.signature_html) }
+      : NONE;
   }
   if (!account) return NONE;
   if (mode === 'variant') {
@@ -65,13 +69,13 @@ export function resolveHeader(
   const mode = draft.header_mode || 'auto';
   if (mode === 'none') return NONE;
   if (mode === 'custom') {
-    return hasContent(draft.header_html) ? { html: draft.header_html!, text: '', source: 'custom', variant: null } : NONE;
+    return hasContent(draft.header_html) ? { ...NONE, html: draft.header_html!, source: 'custom' } : NONE;
   }
   if (mode === 'variant') {
     const v = bySlot(account?.headers, draft.header_variant);
     if (v) return fromVariant(v, 'variant');
   }
-  if (mode === 'auto' && hasContent(draft.header_html)) return { html: draft.header_html!, text: '', source: 'custom', variant: null };
+  if (mode === 'auto' && hasContent(draft.header_html)) return { ...NONE, html: draft.header_html!, source: 'custom' };
   if (!account || draft.reply_message_id || draft.in_reply_to) return NONE;
   return fromVariant(bySlot(account.headers, account.header_default), 'account');
 }
@@ -84,4 +88,22 @@ export function insertSignature(body: string, signatureHtml: string): string {
   const m = html.match(QUOTE_START_RE);
   if (m && m.index != null) return html.slice(0, m.index) + block + '\n' + html.slice(m.index);
   return html + (html ? '\n' : '') + block;
+}
+
+/**
+ * Mail-Gerüst wie composeMail() in signature.js: Header (volle Breite) →
+ * Text mit Signatur „unter dem Text" → Zitat → Signatur „als Fußzeile in
+ * voller Breite" → alte Fußzeile nur, wenn keine Signatur gilt.
+ */
+export function composeMail({ header = '', body = '', signature = NONE, quote = '', legacyFooter = '' }: {
+  header?: string; body?: string; signature?: Pick<Resolved, 'html' | 'position'>; quote?: string; legacyFooter?: string;
+}): string {
+  const sig = signature?.html || '';
+  const atFooter = !!sig && signature.position === 'footer';
+  return [
+    header,
+    insertSignature(body, atFooter ? '' : sig) + (quote ? '\n' + quote : ''),
+    atFooter ? sig : '',
+    sig ? '' : legacyFooter,
+  ].filter(Boolean).join('\n');
 }

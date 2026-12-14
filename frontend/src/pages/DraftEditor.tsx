@@ -4,10 +4,10 @@ import { api } from '../lib/api';
 import { toast } from '../lib/toast';
 import { personalize } from '../lib/personalize';
 import { wrapPreviewHtml } from '../lib/emailShell';
-import { insertSignature, resolveHeader, resolveSignature, type HeaderMode, type SignatureMode } from '../lib/signature';
-import { fillSender } from '../lib/sender';
+import { composeMail, resolveHeader, resolveSignature, type HeaderMode, type SignatureMode } from '../lib/signature';
+import { fillSender, brandProfile } from '../lib/sender';
 import { brandSwatch, isPaletteKey } from '../lib/brandPalette';
-import { previewVars } from '../lib/previewVars';
+import { previewVars, brandPreviewVars } from '../lib/previewVars';
 import { confirmDialog } from '../components/Dialog';
 import { Icon } from '../components/Icon';
 import { useAssets, AssetGrid, AssetDropzone, assetUrl } from '../components/AssetPicker';
@@ -32,7 +32,7 @@ interface PreflightResult {
 
 const STEPS: { n: Step; label: string; sub: string }[] = [
   { n: 1, label: 'Einrichtung', sub: 'Account · Betreff · Vorlage' },
-  { n: 2, label: 'Inhalt', sub: 'HTML · Header/Signatur · Variablen' },
+  { n: 2, label: 'Inhalt', sub: 'Text · Header & Signatur' },
   { n: 3, label: 'Empfänger', sub: 'Kontakte · Listen · Felder' },
   { n: 4, label: 'Senden', sub: 'Anhänge · Test · Versand' },
 ];
@@ -85,7 +85,8 @@ export function DraftEditor() {
   const [perRecipientOpen, setPerRecipientOpen] = useState(false);
   const [mediaOpen, setMediaOpen] = useState(false);
   const [brands, setBrands] = useState<Brand[]>([]);
-  const [applyingBrand, setApplyingBrand] = useState<number | null>(null);
+  // Marke: null = wie das Postfach, 0 = keine, n = diese Marke (wie Header/Signatur).
+  const [brandSel, setBrandSel] = useState<number | null>(null);
   const { assets, uploading: assetUploading, upload: uploadAsset } = useAssets();
 
   // Empfänger-Eingaben
@@ -136,6 +137,7 @@ export function DraftEditor() {
     setSigCustom(d.signature_html || '');
     try { setDraftVars(d.vars ? JSON.parse(d.vars) : {}); } catch { setDraftVars({}); }
     setTrackOpens(d.track_opens ?? null);
+    setBrandSel(d.brand_id ?? null);
   }, []);
 
   const reload = useCallback(async () => {
@@ -150,6 +152,14 @@ export function DraftEditor() {
 
   const loadFields = useCallback(() => {
     api<CustomField[]>('/custom-fields').then(setGlobalFields).catch(() => {});
+  }, []);
+
+  // Header/Signatur pflegt man am Postfach, oft in einem zweiten Tab – beim
+  // Zurückkommen die Postfächer neu laden, damit Vorschau und Auswahl stimmen.
+  useEffect(() => {
+    const onFocus = () => { api<Account[]>('/accounts').then(setAccounts).catch(() => {}); };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, []);
 
   useEffect(() => {
@@ -180,19 +190,6 @@ export function DraftEditor() {
     return () => esRef.current?.close();
   }, [draftId, applyDraft, loadAttachments]);
 
-  // Marke anwenden: Backend mischt die Werte in draft.vars, wir übernehmen das Ergebnis.
-  async function applyBrand(b: Brand) {
-    setApplyingBrand(b.id);
-    try {
-      await save(true);
-      const updated = await api<Draft>(`/drafts/${draftId}/apply-brand/${b.id}`, { method: 'POST', body: {} });
-      try { setDraftVars(updated.vars ? JSON.parse(updated.vars) : {}); } catch { /* ignore */ }
-      setDraft(updated);
-      toast(`Marke „${b.name}“ übernommen`);
-    } catch (e) { toast((e as Error).message, 'err'); }
-    setApplyingBrand(null);
-  }
-
   function parseVars(raw: string | null | undefined): Record<string, string> {
     if (!raw) return {};
     try { return JSON.parse(raw); } catch { return {}; }
@@ -216,7 +213,8 @@ export function DraftEditor() {
     signature_mode: sigMode,
     signature_variant: sigMode === 'variant' ? sigVariant : null,
     signature_html: sigMode === 'custom' ? sigCustom : null,
-  }), [accountId, subject, html, text, mode, replyTo, hdrMode, hdrVariant, footerMode, footerId, headerCustom, footerCustom, filledDraftVars, trackOpens, sigMode, sigVariant, sigCustom]);
+    brand_id: brandSel,
+  }), [accountId, subject, html, text, mode, replyTo, hdrMode, hdrVariant, footerMode, footerId, headerCustom, footerCustom, filledDraftVars, trackOpens, sigMode, sigVariant, sigCustom, brandSel]);
 
   const save = useCallback(async (silent = false) => {
     await api('/drafts/' + draftId, { method: 'PUT', body: saveBody() });
@@ -467,7 +465,14 @@ export function DraftEditor() {
   }
 
   // ---- Abgeleitete Daten ----------------------------------------------------
-  const sigAccount = accounts.find(a => a.id === accountId) ?? null;
+  const rawAccount = accounts.find(a => a.id === accountId) ?? null;
+  // Marke wie der Server (resolveDraftBrand): Entwurf → Postfach → Standardmarke.
+  const accountBrand = (rawAccount?.brand_id ? brands.find(b => b.id === rawAccount.brand_id) : undefined)
+    ?? brands.find(b => b.is_default) ?? null;
+  const activeBrand = brandSel === 0 ? null : brandSel ? brands.find(b => b.id === brandSel) ?? null : accountBrand;
+  const brandValues = brandPreviewVars(activeBrand);
+  // Firmendaten der Marke als Rückfall für leere eigene Angaben (sender.js: brand_profile).
+  const sigAccount = rawAccount ? { ...rawAccount, brand_profile: brandProfile(activeBrand?.vars) } : null;
   const isReplyDraft = !!(draft?.reply_message_id || draft?.in_reply_to);
   const header = resolveHeader({
     header_mode: hdrMode, header_variant: hdrVariant, header_html: hdrMode === 'custom' ? headerCustom : null,
@@ -483,10 +488,12 @@ export function DraftEditor() {
     signature_mode: sigMode, signature_html: sigCustom, signature_variant: sigVariant,
     reply_message_id: draft?.reply_message_id, in_reply_to: draft?.in_reply_to,
   }, sigAccount);
-  // Wie der Server: Header → Text → Signatur → Zitat (Antworten) → alte Fußzeile,
-  // dann die eigenen Absenderdaten ({{from_…}}); Empfänger-Werte erst pro Empfänger.
-  const composedHtml = fillSender((headerHtml ? headerHtml + '\n' : '') + insertSignature(html, signature.html)
-    + (draft?.quote_html ? '\n' + draft.quote_html : '') + (footerHtml ? '\n' + footerHtml : ''), sigAccount);
+  // Wie der Server (composeMail): Header → Text mit Signatur → Zitat →
+  // Fußzeilen-Signatur → alte Fußzeile (nur ohne Signatur), dann die eigenen
+  // Absenderdaten ({{from_…}}); Empfänger-Werte erst pro Empfänger.
+  const composedHtml = fillSender(composeMail({
+    header: headerHtml, body: html, signature, quote: draft?.quote_html || '', legacyFooter: footerHtml,
+  }), sigAccount);
 
   const customFields = useMemo(() => {
     const found = new Set<string>();
@@ -504,8 +511,8 @@ export function DraftEditor() {
   // Vorlagen-Kacheln mit den Werten dieses Entwurfs rendern (also inkl. Marke),
   // damit die Galerie zeigt, wie die Vorlage hier tatsächlich aussieht.
   const galleryVars = useMemo(
-    () => previewVars(globalFields, filledDraftVars),
-    [globalFields, filledDraftVars],
+    () => previewVars(globalFields, { ...brandValues, ...filledDraftVars }),
+    [globalFields, filledDraftVars, brandValues], // eslint-disable-line react-hooks/exhaustive-deps
   );
   const renderTile = useCallback(
     (tpl: Template) => wrapPreviewHtml(personalize(fillSender(tpl.html, sigAccount), galleryVars)),
@@ -517,16 +524,17 @@ export function DraftEditor() {
     const custom = parseVars(r?.vars);
     const defaults = Object.fromEntries(globalFields.map(f => [f.field_key, f.default_value || '']));
     // Reihenfolge = Vorrang: globaler Standard < Entwurfs-Wert < Empfänger-Wert
+    // Marke zwischen Standardwerten und Entwurfs-Werten – wie draftVarsOf im Server.
     const vars = r
-      ? { ...defaults, ...filledDraftVars, name: r.name || r.email.split('@')[0], email: r.email, ...custom }
-      : { ...defaults, ...filledDraftVars, name: '', email: '' };
+      ? { ...defaults, ...brandValues, ...filledDraftVars, name: r.name || r.email.split('@')[0], email: r.email, ...custom }
+      : { ...defaults, ...brandValues, ...filledDraftVars, name: '', email: '' };
     return {
       // Wie beim Versand umschlossen – die Vorschau zeigt damit exakt das Ergebnis.
       html: wrapPreviewHtml(personalize(composedHtml, vars)),
       subject: personalize(subject, vars),
       to: r ? (r.name ? `${r.name} <${r.email}>` : r.email) : '(kein Empfänger)',
     };
-  }, [composedHtml, subject, toRecipients, previewRecipient, globalFields, filledDraftVars]);
+  }, [composedHtml, subject, toRecipients, previewRecipient, globalFields, filledDraftVars, activeBrand]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stepDone: Record<Step, boolean> = {
     1: accountId !== '' && subject.trim() !== '',
@@ -539,11 +547,8 @@ export function DraftEditor() {
   if (!draft) return <><Backlink />{[0, 1, 2].map(i => <div key={i} className="skel skel-row" />)}</>;
 
   const fullTemplates = templates.filter(t => t.kind === 'full');
-  const footerTemplates = templates.filter(t => t.kind === 'footer');
   const sigVariants = sigAccount?.signatures ?? [];
   const hdrVariants = sigAccount?.headers ?? [];
-  const variantLabel = (r: { source: string | null; variant: number | null; name?: string }, none: string) =>
-    !r.source ? none : r.source === 'custom' ? 'Eigenes HTML' : `${r.name ?? 'Variante ' + r.variant}${r.source === 'account' ? ' (Standard)' : ''}`;
   const account = accounts.find(a => a.id === accountId);
 
   return (
@@ -609,27 +614,6 @@ export function DraftEditor() {
                   Werden pro Empfänger ersetzt. Eigene Variablen legst du in Schritt 2 („Inhalt“) an — Werte pro Empfänger folgen in Schritt 3.
                 </div>
 
-                {brands.length > 0 && (
-                  <>
-                    <label>Marke <span className="muted" style={{ textTransform: 'none', letterSpacing: 0 }}>(setzt Firma, Farbe &amp; Kontaktdaten auf einmal)</span></label>
-                    <div className="chips">
-                      {brands.map(b => {
-                        const active = Object.entries(b.vars).every(([k, v]) => !v || draftVars[k] === v);
-                        return (
-                          <button key={b.id} className={'chip' + (active ? ' active' : '')}
-                            disabled={applyingBrand !== null}
-                            title={Object.entries(b.vars).map(([k, v]) => `${k}: ${v}`).join('\n')}
-                            onClick={() => applyBrand(b)}>
-                            <span className="brand-dot" style={{ background: brandSwatch(b) }} />
-                            {applyingBrand === b.id ? 'Übernimmt …' : b.name}
-                          </button>
-                        );
-                      })}
-                      <Link className="chip" to={ROUTES.manage.brands} title="Marken bearbeiten"><Icon name="edit" size={12} /> Verwalten</Link>
-                    </div>
-                  </>
-                )}
-
                 <label>Versandmodus</label>
                 <div className="opt-row">
                   <button className={'opt-tile' + (mode === 'batch' ? ' active' : '')} onClick={() => setMode('batch')}>
@@ -653,7 +637,7 @@ export function DraftEditor() {
                     {fullTemplates.map(t => (
                       <button key={t.id} className="tpl-card" onClick={() => applyFullTemplate(t)} title={`„${t.name}“ übernehmen`}>
                         <span className="tpl-thumb">
-                          <iframe tabIndex={-1} title={t.name} srcDoc={renderTile(t)} sandbox="" loading="lazy" scrolling="no" />
+                          <iframe tabIndex={-1} title={t.name} srcDoc={renderTile(t)} sandbox="allow-same-origin" loading="lazy" scrolling="no" />
                         </span>
                         <span className="tpl-meta">
                           <span className="title">{t.name}</span>
@@ -671,30 +655,97 @@ export function DraftEditor() {
           {/* ============ Schritt 2: Inhalt ============ */}
           {step === 2 && (
             <div className="step-panel">
-              <div className="mail-structure" aria-label="Aktueller E-Mail-Aufbau">
-                <a href="#draft-header" className={header.source ? 'active' : ''}>
-                  <span>Header</span>
-                  <strong>{variantLabel(header, 'Ohne Header')}</strong>
-                </a>
-                <a href="#draft-body" className={html.trim() ? 'active' : ''}>
-                  <span>Body</span>
-                  <strong>{html.trim() ? 'Inhalt vorhanden' : 'Noch leer'}</strong>
-                </a>
-                <a href="#draft-signature" className={signature.source ? 'active' : ''}>
-                  <span>Signatur</span>
-                  <strong>{variantLabel(signature, 'Ohne Signatur')}</strong>
-                </a>
-                {draft.quote_html && (
-                  <a href="#draft-signature" className="active">
-                    <span>Zitat</span>
-                    <strong>Originalmail</strong>
-                  </a>
+              <div className="card blocks-card" id="draft-blocks">
+                <div className="blocks-row">
+                  <label className="blocks-pick">
+                    <span>Marke</span>
+                    <select value={brandSel == null ? 'auto' : String(brandSel)}
+                      onChange={e => setBrandSel(e.target.value === 'auto' ? null : Number(e.target.value))}>
+                      <option value="auto">{(accountBrand?.name ?? 'Keine') + ' (vom Postfach)'}</option>
+                      {brands.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+                      <option value="0">Ohne Marke</option>
+                    </select>
+                  </label>
+                  <span className="blocks-sep" aria-hidden>·</span>
+                  <label className="blocks-pick">
+                    <span>Header</span>
+                    <select value={hdrMode === 'variant' ? `v:${hdrVariant}` : hdrMode}
+                      onChange={e => {
+                        const v = e.target.value;
+                        if (v.startsWith('v:')) { setHdrMode('variant'); setHdrVariant(Number(v.slice(2))); }
+                        else setHdrMode(v as HeaderMode);
+                      }}>
+                      <option value="auto">
+                        {'Standard – ' + (!sigAccount ? 'kein Absender gewählt'
+                          : isReplyDraft ? 'bei Antworten keiner'
+                            : hdrVariants.find(v => v.slot === sigAccount.header_default)?.name ?? 'keiner eingerichtet')}
+                      </option>
+                      {hdrVariants.map(v => <option key={v.slot} value={`v:${v.slot}`}>{v.name}</option>)}
+                      <option value="none">Ohne Header</option>
+                      {(hdrMode === 'custom' || headerCustom) && <option value="custom">Eigener (nur dieser Entwurf)</option>}
+                    </select>
+                  </label>
+                  <span className="blocks-sep" aria-hidden>·</span>
+                  <label className="blocks-pick">
+                    <span>Signatur</span>
+                    <select value={sigMode === 'variant' ? `v:${sigVariant}` : sigMode}
+                      onChange={e => {
+                        const v = e.target.value;
+                        if (v.startsWith('v:')) { setSigMode('variant'); setSigVariant(Number(v.slice(2))); }
+                        else if (v === 'custom') {
+                          const base = sigVariants.find(x => x.slot === (sigMode === 'variant' ? sigVariant : sigAccount?.signature_default));
+                          if (!sigCustom && base) setSigCustom(base.html);
+                          setSigMode('custom');
+                        } else setSigMode(v as SignatureMode);
+                      }}>
+                      <option value="auto">
+                        {'Standard – ' + (!sigAccount ? 'kein Absender gewählt'
+                          : sigAccount.signature_default == null ? 'keine eingerichtet'
+                            : (isReplyDraft ? sigAccount.signature_reply === 0 : sigAccount.signature_new === 0)
+                              ? (isReplyDraft ? 'bei Antworten aus' : 'bei neuen Mails aus')
+                              : sigVariants.find(v => v.slot === sigAccount.signature_default)?.name ?? '')}
+                      </option>
+                      {sigVariants.map(v => <option key={v.slot} value={`v:${v.slot}`}>{v.name}</option>)}
+                      <option value="none">Ohne Signatur</option>
+                      <option value="custom">Eigene (nur dieser Entwurf)</option>
+                    </select>
+                  </label>
+                  <Link className="btn ghost sm icon-only" to={ROUTES.manage.accounts} title="Marke, Header und Signaturen am Postfach bearbeiten">
+                    <Icon name="edit" size={13} />
+                  </Link>
+                </div>
+                <div className="muted small">
+                  {activeBrand ? <><span className="brand-dot" style={{ background: brandSwatch(activeBrand), display: 'inline-block', marginRight: 5 }} />Farben von „{activeBrand.name}“ · </> : 'Ohne Markenfarben · '}
+                  {header.source ? 'Header oben' : 'kein Header'}
+                  {' · '}
+                  {!signature.source ? 'keine Signatur'
+                    : signature.position === 'footer' ? 'Signatur als Fußzeile in voller Breite ganz unten'
+                      : isReplyDraft ? 'Signatur direkt unter deinem Text, über dem Zitat' : 'Signatur direkt unter deinem Text'}
+                  {isReplyDraft && !header.source && hdrMode === 'auto' && ' · Antworten bekommen nur einen Header, wenn du ihn hier wählst'}
+                </div>
+                {hdrMode === 'custom' && (
+                  <>
+                    <label>Eigener Header (HTML, nur dieser Entwurf)</label>
+                    <textarea rows={4} value={headerCustom} placeholder="<div>…</div>" onChange={e => setHeaderCustom(e.target.value)} />
+                  </>
+                )}
+                {sigMode === 'custom' && (
+                  <>
+                    <label>Eigene Signatur (HTML, nur dieser Entwurf)</label>
+                    <textarea rows={4} value={sigCustom} placeholder="<p>Viele Grüße<br>{{from_name}}</p>" onChange={e => setSigCustom(e.target.value)} />
+                  </>
                 )}
                 {footerMode !== 'none' && (
-                  <a href="#draft-footer" className="active">
-                    <span>Fußzeile (alt)</span>
-                    <strong>{footerMode === 'template' ? (footerTemplates.find(t => t.id === footerId)?.name || 'Vorlage') : 'Eigenes HTML'}</strong>
-                  </a>
+                  <div className="acct-probe" style={{ marginTop: 10 }}>
+                    <Icon name="alert" size={13} />
+                    <span className="grow">
+                      An diesem Entwurf hängt noch eine alte Fußzeile.
+                      {signature.source ? ' Sie wird nicht mitgeschickt, weil die Signatur gilt.' : ' Sie steht ganz unten in der Mail.'}
+                    </span>
+                    <button className="btn ghost sm" onClick={() => { setFooterMode('none'); setFooterCustom(''); setFooterId(''); }}>
+                      Entfernen
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -782,102 +833,6 @@ export function DraftEditor() {
                 </div>
               </div>
 
-              <div className="card" id="draft-header">
-                <h2>Header</h2>
-                <div className="muted small" style={{ marginBottom: 10 }}>
-                  Steht <strong>über</strong> deinem Text. Varianten und eigene Daten pflegst du am Postfach unter{' '}
-                  <Link to={ROUTES.manage.accounts}>Konten → Header</Link>. Bei Antworten gibt es nur einen Header,
-                  wenn du hier ausdrücklich einen wählst.
-                </div>
-                <div className="opt-row">
-                  <button className={'opt-tile' + (hdrMode === 'auto' ? ' active' : '')} onClick={() => setHdrMode('auto')}>
-                    Standard
-                    <small>{!sigAccount ? 'Kein Absender gewählt'
-                      : isReplyDraft ? 'Bei Antworten ohne'
-                        : hdrVariants.find(v => v.slot === sigAccount.header_default)?.name ?? 'Postfach hat keinen'}</small>
-                  </button>
-                  {hdrVariants.map(v => (
-                    <button key={v.slot} className={'opt-tile' + (hdrMode === 'variant' && hdrVariant === v.slot ? ' active' : '')}
-                      onClick={() => { setHdrMode('variant'); setHdrVariant(v.slot); }}>
-                      {v.name}<small>Variante {v.slot}</small>
-                    </button>
-                  ))}
-                  <button className={'opt-tile' + (hdrMode === 'none' ? ' active' : '')} onClick={() => setHdrMode('none')}>
-                    Ohne Header<small>Nur für diesen Entwurf</small>
-                  </button>
-                  {(hdrMode === 'custom' || headerCustom) && (
-                    <button className={'opt-tile' + (hdrMode === 'custom' ? ' active' : '')} onClick={() => setHdrMode('custom')}>
-                      Eigenes HTML<small>Nur für diesen Entwurf</small>
-                    </button>
-                  )}
-                </div>
-                {hdrMode === 'custom' && (
-                  <textarea rows={5} style={{ marginTop: 10 }} value={headerCustom} placeholder="<div>…Header-HTML…</div>"
-                    onChange={e => setHeaderCustom(e.target.value)} />
-                )}
-              </div>
-
-              <div className="card" id="draft-signature">
-                <h2>Signatur</h2>
-                <div className="muted small" style={{ marginBottom: 10 }}>
-                  Kommt direkt unter deinen Text{isReplyDraft ? ' – über das Zitat der Originalmail' : ''}, mit deinen eigenen
-                  Daten. Varianten pflegst du am Postfach unter <Link to={ROUTES.manage.accounts}>Konten → Signatur</Link>.
-                </div>
-                <div className="opt-row">
-                  <button className={'opt-tile' + (sigMode === 'auto' ? ' active' : '')} onClick={() => setSigMode('auto')}>
-                    Standard
-                    <small>{!sigAccount ? 'Kein Absender gewählt'
-                      : sigAccount.signature_default == null ? 'Postfach hat keine'
-                        : sigMode === 'auto' && !signature.source ? 'Für diesen Mail-Typ aus'
-                          : sigVariants.find(v => v.slot === sigAccount.signature_default)?.name}</small>
-                  </button>
-                  {sigVariants.map(v => (
-                    <button key={v.slot} className={'opt-tile' + (sigMode === 'variant' && sigVariant === v.slot ? ' active' : '')}
-                      onClick={() => { setSigMode('variant'); setSigVariant(v.slot); }}>
-                      {v.name}<small>Variante {v.slot}</small>
-                    </button>
-                  ))}
-                  <button className={'opt-tile' + (sigMode === 'none' ? ' active' : '')} onClick={() => setSigMode('none')}>
-                    Ohne Signatur<small>Nur für diesen Entwurf</small>
-                  </button>
-                  <button className={'opt-tile' + (sigMode === 'custom' ? ' active' : '')}
-                    onClick={() => {
-                      const base = sigVariants.find(v => v.slot === (sigMode === 'variant' ? sigVariant : sigAccount?.signature_default));
-                      if (!sigCustom && base) setSigCustom(base.html);
-                      setSigMode('custom');
-                    }}>
-                    Eigene<small>Nur für diesen Entwurf</small>
-                  </button>
-                </div>
-                {sigMode === 'custom' && (
-                  <textarea rows={5} style={{ marginTop: 10 }} value={sigCustom} placeholder="<p>Viele Grüße<br>{{from_name}}</p>"
-                    onChange={e => setSigCustom(e.target.value)} />
-                )}
-                {signature.html && (
-                  <div className="sig-inline">
-                    <iframe tabIndex={-1} title="Signatur" sandbox=""
-                      srcDoc={wrapPreviewHtml(personalize(fillSender(signature.html, sigAccount), galleryVars))} />
-                  </div>
-                )}
-                {draft.quote_html && (
-                  <div className="muted small" style={{ marginTop: 10 }}>
-                    Das Zitat der Originalmail hängt der Server unter die Signatur (im Text-Teil mit „&gt; “).
-                  </div>
-                )}
-              </div>
-
-              {footerMode !== 'none' && (
-                <div className="card" id="draft-footer">
-                  <h2>Fußzeile (alt)</h2>
-                  <div className="muted small" style={{ marginBottom: 10 }}>
-                    Dieser Entwurf trägt noch eine Fußzeile aus einer Vorlage. Eigene Kontaktdaten gehören heute in die
-                    Signatur des Postfachs – die Fußzeile kannst du entfernen.
-                  </div>
-                  <button className="btn danger sm" onClick={() => { setFooterMode('none'); setFooterCustom(''); setFooterId(''); }}>
-                    <Icon name="trash" size={13} /> Fußzeile entfernen
-                  </button>
-                </div>
-              )}
               <StepNav step={step} setStep={setStep} />
             </div>
           )}
@@ -1125,7 +1080,7 @@ export function DraftEditor() {
               An: {preview.to} · Betreff: {preview.subject || '(kein Betreff)'}
             </div>
             <div className={'preview-frame ' + previewDevice}>
-              <iframe className="preview" title="Vorschau" sandbox=""
+              <iframe className="preview" title="Vorschau" sandbox="allow-same-origin"
                 srcDoc={preview.html || '<em style="font-family:sans-serif;color:#888">Kein HTML-Inhalt</em>'} />
             </div>
           </div>
