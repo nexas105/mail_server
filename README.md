@@ -46,7 +46,7 @@ Inhalt:
 - **Kontext für die KI**: Notizen, Fakten und Schreibstil je Kontakt, Vermeiden-Regeln und Kontext-Anforderungen, über MCP abfragbar
 - **GitHub**: Repositories mit Kontakten verknüpfen; Commits, Issues und Dateien per MCP lesen (Token verschlüsselt gespeichert)
 - **SMTP-Accounts** verwalten, Passwörter AES-256-GCM-verschlüsselt; Standard-Header und -Footer pro Account
-- **Signatur je Postfach**: fest am Konto (WYSIWYG, Platzhalter `{{from_name}}`, `{{from_email}}`, `{{reply_to}}`, `{{account_name}}`, Live-Vorschau als Mail und Text), getrennt schaltbar für neue Mails und Antworten. Hängt automatisch an jeden Entwurf des Kontos (unter den Text, bei Antworten über das Zitat, im Text-Teil nach `-- `); im Entwurf abschaltbar oder durch eine eigene ersetzbar. MCP: `get_signature`, `set_signature`, `preview_signature`, `signature` an `create_draft`/`update_draft`/`reply_to_message`
+- **Absenderdaten, Signatur und Header je Postfach**: eigene Daten am Konto (Name, Rolle, Firma, E-Mail, Telefon, Mobil, Anschrift, Website, Impressum/Datenschutz, eigene Felder) als `{{from_…}}`-Platzhalter – getrennt von den Empfänger-Werten `{{name}}`, `{{email}}`, `{{firma}}`. Je Postfach bis zu 3 Signatur- und 3 Header-Varianten, jeweils HTML und Klartext (für den Nur-Text-Teil), eine davon Standard; Vorlagen dienen als Bausteine. Leere Felder verschwinden samt Beschriftung (`{{#from_telefon}}Tel. {{from_telefon}}{{/from_telefon}}`). Signatur unter dem Text, bei Antworten über dem Zitat; Header nur bei neuen Mails (bei Antworten nur ausdrücklich gewählt). Im Entwurf: Standard, andere Variante, ohne oder eigene. MCP: `get_signature`, `set_signature`, `set_sender_profile`, `preview_signature`, `signature_variant`/`header_variant` an `create_draft`/`update_draft`/`reply_to_message`
 - **Batch-Versand**: pro Empfänger eine eigene, personalisierte Mail oder eine gemeinsame Mail; To / Cc / Bcc, Reply-To
 - **Live-Fortschritt** beim Senden (Server-Sent Events), Fehlgeschlagene gezielt erneut senden, Versand-Protokoll
 - **Zustellung nachverfolgen**: Bounces (RFC 3464) automatisch zuordnen, Öffnungen optional per Zählpixel
@@ -404,11 +404,14 @@ Alle Werkzeuge zusammen belegen im KI-Client rund 22.000 Token Kontext, bevor
 `get_writing_briefing` und der Kontakt-Kontext stecken in `mail` und
 `whatsapp`, `list_contacts`/`list_lists`/`list_smtp_accounts` zusätzlich in `mail`.
 
-Header, Footer und Marke: `create_draft` erwartet in `html` nur den Inhalt. Header
-und Footer kommen als Standard des Absenders, die Marke als Standardmarke –
-überschreibbar mit `header_template_id`, `footer_template_id`, `brand_id` (`null` =
-ohne), auch nachträglich per `update_draft`. Die Antwort meldet unter `bausteine`,
-was tatsächlich dranhängt.
+Header, Signatur und Marke: `create_draft` erwartet in `html` nur den Inhalt. Header
+und Signatur kommen als Standard-Variante des Postfachs (mit dessen eigenen
+Absenderdaten), die Marke als Standardmarke – wählbar mit `header_variant`,
+`signature_variant` (1–3, `null` = ohne) und `brand_id`, auch nachträglich per
+`update_draft`. `header_template_id`/`footer_template_id` gehen weiterhin (veraltet).
+Die Antwort meldet unter `bausteine`, was tatsächlich dranhängt. Antworten
+(`reply_to_message`, UI) legen das Zitat getrennt vom Text ab: Text → Signatur →
+Zitat („Am … um … schrieb …", im Text-Teil mit `> `).
 
 ```bash
 # HTTP: eigener Pfad je Set, mit + kombinierbar
@@ -501,7 +504,8 @@ Unterstützte Felder:
 - `subject`, `html`, `text`, `reply_to` und `mode` (`batch` oder `single`)
 - `vars`: gemeinsame Variablen; Empfängerwerte überschreiben diese
 - `template_id`: übernimmt Betreff und HTML einer gespeicherten Vorlage
-- `header_template_id`, `footer_template_id`: optionale Bausteine
+- `signature_variant`, `header_variant`: Variante des Postfachs (1–3, `null` = ohne; weglassen = Standard)
+- `header_template_id`, `footer_template_id`: veraltet, optionale Bausteine
 - `attachments`: `{ "filename", "mimetype", "base64" }`
 
 Alternativ zum Bearer-Header wird `X-API-Key` unterstützt. Erfolgreiche Antworten

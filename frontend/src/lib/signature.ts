@@ -1,30 +1,27 @@
-// Spiegelt backend/src/signature.js – die Live-Vorschau im Editor muss die
-// Signatur genauso setzen wie der Server beim Versand (unter den Text, bei
-// Antworten über das Zitat). Ändert sich die Logik dort, hier nachziehen.
-import type { Account } from './types';
+// Spiegelt backend/src/signature.js – die Live-Vorschau im Editor muss Header
+// und Signatur genauso setzen wie der Server beim Versand (Header oben,
+// Signatur unter den Text, das Zitat einer Antwort immer darunter). Ändert
+// sich die Logik dort, hier nachziehen.
+import type { Account, Variant } from './types';
+import { fillSender } from './sender';
 
 export const SIGNATURE_CLASS = 'relay-signature';
 export const QUOTE_CLASS = 'relay-quote';
-export type SignatureMode = 'auto' | 'none' | 'custom';
+export type SignatureMode = 'auto' | 'none' | 'custom' | 'variant';
+export type HeaderMode = 'auto' | 'none' | 'custom' | 'variant';
 
 const QUOTE_START_RE = new RegExp(
-  `<div[^>]*class="[^"]*\\b${QUOTE_CLASS}\\b[^"]*"[^>]*>`
-  + '|<hr\\s*\\/?>\\s*<p style="color:#777;font-size:13px">Am ',
+  `<div\\b[^>]*\\bclass=["'][^"']*\\b${QUOTE_CLASS}\\b[^"']*["'][^>]*>`
+  + '|<hr\\b[^>]*>\\s*<p\\b[^>]*>\\s*Am ',
   'i',
 );
 
 type AccountLike = Pick<Account, 'name' | 'from_name' | 'from_email' | 'reply_to'>
-  & Partial<Pick<Account, 'signature_html' | 'signature_new' | 'signature_reply'>>;
+  & Partial<Pick<Account, 'profile' | 'signatures' | 'headers' | 'signature_default' | 'header_default' | 'signature_new' | 'signature_reply'>>;
 
+/** Absender-Platzhalter einsetzen (Kompatibilität zum alten Namen). */
 export function fillAccountPlaceholders(html: string | null | undefined, account?: AccountLike | null): string {
-  if (!html) return '';
-  const values: Record<string, string> = {
-    from_name: account?.from_name || account?.name || '',
-    from_email: account?.from_email || '',
-    reply_to: account?.reply_to || account?.from_email || '',
-    account_name: account?.name || '',
-  };
-  return html.replace(/\{\{\s*(from_name|from_email|reply_to|account_name)\s*\}\}/g, (_, k: string) => values[k]);
+  return fillSender(html || '', account, 'html');
 }
 
 export function hasContent(html: string | null | undefined): boolean {
@@ -33,22 +30,50 @@ export function hasContent(html: string | null | undefined): boolean {
   return html.replace(/<[^>]+>/g, '').replace(/&nbsp;|\s/g, '').length > 0;
 }
 
+type Resolved = { html: string; text: string; source: 'account' | 'variant' | 'custom' | null; variant: number | null; name?: string };
+const NONE: Resolved = { html: '', text: '', source: null, variant: null };
+
+const bySlot = (list: Variant[] | undefined, slot: number | null | undefined) =>
+  slot == null ? null : (list ?? []).find(v => v.slot === Number(slot)) ?? null;
+const fromVariant = (v: Variant | null, source: Resolved['source']): Resolved =>
+  v && (hasContent(v.html) || v.text.trim()) ? { html: v.html, text: v.text, source, variant: v.slot, name: v.name } : NONE;
+
 export function resolveSignature(
-  draft: { signature_mode?: string | null; signature_html?: string | null; reply_message_id?: number | null; in_reply_to?: string | null },
+  draft: { signature_mode?: string | null; signature_html?: string | null; signature_variant?: number | null; reply_message_id?: number | null; in_reply_to?: string | null },
   account?: AccountLike | null,
-): { html: string; source: 'account' | 'custom' | null } {
+): Resolved {
   const mode = draft.signature_mode || 'auto';
-  if (mode === 'none') return { html: '', source: null };
+  if (mode === 'none') return NONE;
   if (mode === 'custom') {
-    return hasContent(draft.signature_html)
-      ? { html: fillAccountPlaceholders(draft.signature_html, account), source: 'custom' }
-      : { html: '', source: null };
+    return hasContent(draft.signature_html) ? { html: draft.signature_html!, text: '', source: 'custom', variant: null } : NONE;
   }
-  if (!account || !hasContent(account.signature_html)) return { html: '', source: null };
+  if (!account) return NONE;
+  if (mode === 'variant') {
+    const v = bySlot(account.signatures, draft.signature_variant);
+    if (v) return fromVariant(v, 'variant');
+  }
   const isReply = !!(draft.reply_message_id || draft.in_reply_to);
   const enabled = isReply ? account.signature_reply !== 0 : account.signature_new !== 0;
-  if (!enabled) return { html: '', source: null };
-  return { html: fillAccountPlaceholders(account.signature_html, account), source: 'account' };
+  if (!enabled) return NONE;
+  return fromVariant(bySlot(account.signatures, account.signature_default), 'account');
+}
+
+export function resolveHeader(
+  draft: { header_mode?: string | null; header_html?: string | null; header_variant?: number | null; reply_message_id?: number | null; in_reply_to?: string | null },
+  account?: AccountLike | null,
+): Resolved {
+  const mode = draft.header_mode || 'auto';
+  if (mode === 'none') return NONE;
+  if (mode === 'custom') {
+    return hasContent(draft.header_html) ? { html: draft.header_html!, text: '', source: 'custom', variant: null } : NONE;
+  }
+  if (mode === 'variant') {
+    const v = bySlot(account?.headers, draft.header_variant);
+    if (v) return fromVariant(v, 'variant');
+  }
+  if (mode === 'auto' && hasContent(draft.header_html)) return { html: draft.header_html!, text: '', source: 'custom', variant: null };
+  if (!account || draft.reply_message_id || draft.in_reply_to) return NONE;
+  return fromVariant(bySlot(account.headers, account.header_default), 'account');
 }
 
 export function insertSignature(body: string, signatureHtml: string): string {
@@ -60,18 +85,3 @@ export function insertSignature(body: string, signatureHtml: string): string {
   if (m && m.index != null) return html.slice(0, m.index) + block + '\n' + html.slice(m.index);
   return html + (html ? '\n' : '') + block;
 }
-
-/** Bausteine für den Signatur-Editor: Platzhalter, die das Postfach füllt. */
-export const SIGNATURE_PLACEHOLDERS = [
-  { key: 'from_name', label: 'Absender-Name' },
-  { key: 'from_email', label: 'Absender-Adresse' },
-  { key: 'reply_to', label: 'Antwort-Adresse' },
-  { key: 'account_name', label: 'Konto-Name' },
-];
-
-/** Startpunkt, wenn ein Postfach noch keine Signatur hat. */
-export const SIGNATURE_STARTER = `<table cellpadding="0" cellspacing="0" style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#333">
-  <tr><td style="padding-top:12px">Viele Grüße</td></tr>
-  <tr><td style="padding-top:8px"><strong>{{from_name}}</strong></td></tr>
-  <tr><td style="color:#666"><a href="mailto:{{from_email}}" style="color:#666">{{from_email}}</a></td></tr>
-</table>`;

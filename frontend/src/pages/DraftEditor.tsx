@@ -4,7 +4,8 @@ import { api } from '../lib/api';
 import { toast } from '../lib/toast';
 import { personalize } from '../lib/personalize';
 import { wrapPreviewHtml } from '../lib/emailShell';
-import { insertSignature, resolveSignature, type SignatureMode } from '../lib/signature';
+import { insertSignature, resolveHeader, resolveSignature, type HeaderMode, type SignatureMode } from '../lib/signature';
+import { fillSender } from '../lib/sender';
 import { brandSwatch, isPaletteKey } from '../lib/brandPalette';
 import { previewVars } from '../lib/previewVars';
 import { confirmDialog } from '../components/Dialog';
@@ -31,7 +32,7 @@ interface PreflightResult {
 
 const STEPS: { n: Step; label: string; sub: string }[] = [
   { n: 1, label: 'Einrichtung', sub: 'Account · Betreff · Vorlage' },
-  { n: 2, label: 'Inhalt', sub: 'HTML · Header/Footer · Variablen' },
+  { n: 2, label: 'Inhalt', sub: 'HTML · Header/Signatur · Variablen' },
   { n: 3, label: 'Empfänger', sub: 'Kontakte · Listen · Felder' },
   { n: 4, label: 'Senden', sub: 'Anhänge · Test · Versand' },
 ];
@@ -59,14 +60,17 @@ export function DraftEditor() {
   const [trackOpens, setTrackOpens] = useState<0 | 1 | null>(null);
   const [tracking, setTracking] = useState<TrackingStatus | null>(null);
   const [replyTo, setReplyTo] = useState('');
-  const [headerMode, setHeaderMode] = useState<BlockMode>('none');
-  const [footerMode, setFooterMode] = useState<BlockMode>('none');
-  const [headerId, setHeaderId] = useState<number | ''>('');
-  const [footerId, setFooterId] = useState<number | ''>('');
+  // Header: 'auto' = Standard des Postfachs, 'variant' = hdrVariant, 'none', 'custom' = eigenes HTML.
+  const [hdrMode, setHdrMode] = useState<HeaderMode>('auto');
+  const [hdrVariant, setHdrVariant] = useState<number | null>(null);
   const [headerCustom, setHeaderCustom] = useState('');
+  // Fußzeile gibt es nur noch an alten Entwürfen (bzw. per API/MCP gesetzt) – entfernbar.
+  const [footerMode, setFooterMode] = useState<BlockMode>('none');
+  const [footerId, setFooterId] = useState<number | ''>('');
   const [footerCustom, setFooterCustom] = useState('');
-  // Signatur: 'auto' = die feste des Postfachs (Standard), 'none', 'custom'.
+  // Signatur: 'auto' = Standard des Postfachs, 'variant' = sigVariant, 'none', 'custom'.
   const [sigMode, setSigMode] = useState<SignatureMode>('auto');
+  const [sigVariant, setSigVariant] = useState<number | null>(null);
   const [sigCustom, setSigCustom] = useState('');
   const [contentTab, setContentTab] = useState<'html' | 'text'>('html');
   const editorRef = useRef<HtmlEditorHandle>(null);
@@ -120,13 +124,15 @@ export function DraftEditor() {
     setText(d.text);
     setMode(d.mode);
     setReplyTo(d.reply_to || '');
-    setHeaderId(d.header_template_id ?? '');
     setFooterId(d.footer_template_id ?? '');
     setHeaderCustom(d.header_html || '');
     setFooterCustom(d.footer_html || '');
-    setHeaderMode(d.header_template_id ? 'template' : d.header_html ? 'custom' : 'none');
-    setFooterMode(d.footer_template_id ? 'template' : d.footer_html ? 'custom' : 'none');
+    // Alte Entwürfe mit gespeichertem Header-HTML: als „eigener Header" zeigen.
+    setHdrMode((d.header_mode as HeaderMode) || (d.header_html ? 'custom' : 'auto'));
+    setHdrVariant(d.header_variant ?? null);
+    setFooterMode(d.footer_html ? 'custom' : d.footer_template_id ? 'template' : 'none');
     setSigMode((d.signature_mode as SignatureMode) || 'auto');
+    setSigVariant(d.signature_variant ?? null);
     setSigCustom(d.signature_html || '');
     try { setDraftVars(d.vars ? JSON.parse(d.vars) : {}); } catch { setDraftVars({}); }
     setTrackOpens(d.track_opens ?? null);
@@ -200,15 +206,17 @@ export function DraftEditor() {
 
   const saveBody = useCallback(() => ({
     account_id: accountId || null, subject, html, text, mode, reply_to: replyTo,
-    header_template_id: headerMode === 'template' ? (headerId || null) : null,
+    header_mode: hdrMode,
+    header_variant: hdrMode === 'variant' ? hdrVariant : null,
+    header_html: hdrMode === 'custom' ? headerCustom : null,
     footer_template_id: footerMode === 'template' ? (footerId || null) : null,
-    header_html: headerMode === 'custom' ? headerCustom : null,
     footer_html: footerMode === 'custom' ? footerCustom : null,
     vars: filledDraftVars,
     track_opens: trackOpens,
     signature_mode: sigMode,
+    signature_variant: sigMode === 'variant' ? sigVariant : null,
     signature_html: sigMode === 'custom' ? sigCustom : null,
-  }), [accountId, subject, html, text, mode, replyTo, headerMode, footerMode, headerId, footerId, headerCustom, footerCustom, filledDraftVars, trackOpens, sigMode, sigCustom]);
+  }), [accountId, subject, html, text, mode, replyTo, hdrMode, hdrVariant, footerMode, footerId, headerCustom, footerCustom, filledDraftVars, trackOpens, sigMode, sigVariant, sigCustom]);
 
   const save = useCallback(async (silent = false) => {
     await api('/drafts/' + draftId, { method: 'PUT', body: saveBody() });
@@ -459,20 +467,26 @@ export function DraftEditor() {
   }
 
   // ---- Abgeleitete Daten ----------------------------------------------------
-  const headerHtml = headerMode === 'template'
-    ? (headerId ? (templates.find(t => t.id === headerId)?.html ?? '') : '')
-    : headerMode === 'custom' ? headerCustom : '';
+  const sigAccount = accounts.find(a => a.id === accountId) ?? null;
+  const isReplyDraft = !!(draft?.reply_message_id || draft?.in_reply_to);
+  const header = resolveHeader({
+    header_mode: hdrMode, header_variant: hdrVariant, header_html: hdrMode === 'custom' ? headerCustom : null,
+    reply_message_id: draft?.reply_message_id, in_reply_to: draft?.in_reply_to,
+  }, sigAccount);
+  const headerHtml = header.html;
   const footerHtml = footerMode === 'template'
     ? (footerId ? (templates.find(t => t.id === footerId)?.html ?? '') : '')
     : footerMode === 'custom' ? footerCustom : '';
   // Signatur genau wie der Server: aus dem aktuell gewählten Postfach, unter
   // den Text bzw. über das Zitat (lib/signature.ts spiegelt signature.js).
-  const sigAccount = accounts.find(a => a.id === accountId) ?? null;
   const signature = resolveSignature({
-    signature_mode: sigMode, signature_html: sigCustom,
+    signature_mode: sigMode, signature_html: sigCustom, signature_variant: sigVariant,
     reply_message_id: draft?.reply_message_id, in_reply_to: draft?.in_reply_to,
   }, sigAccount);
-  const composedHtml = (headerHtml ? headerHtml + '\n' : '') + insertSignature(html, signature.html) + (footerHtml ? '\n' + footerHtml : '');
+  // Wie der Server: Header → Text → Signatur → Zitat (Antworten) → alte Fußzeile,
+  // dann die eigenen Absenderdaten ({{from_…}}); Empfänger-Werte erst pro Empfänger.
+  const composedHtml = fillSender((headerHtml ? headerHtml + '\n' : '') + insertSignature(html, signature.html)
+    + (draft?.quote_html ? '\n' + draft.quote_html : '') + (footerHtml ? '\n' + footerHtml : ''), sigAccount);
 
   const customFields = useMemo(() => {
     const found = new Set<string>();
@@ -494,8 +508,8 @@ export function DraftEditor() {
     [globalFields, filledDraftVars],
   );
   const renderTile = useCallback(
-    (tpl: Template) => wrapPreviewHtml(personalize(tpl.html, galleryVars)),
-    [galleryVars],
+    (tpl: Template) => wrapPreviewHtml(personalize(fillSender(tpl.html, sigAccount), galleryVars)),
+    [galleryVars, sigAccount],
   );
 
   const preview = useMemo(() => {
@@ -525,8 +539,11 @@ export function DraftEditor() {
   if (!draft) return <><Backlink />{[0, 1, 2].map(i => <div key={i} className="skel skel-row" />)}</>;
 
   const fullTemplates = templates.filter(t => t.kind === 'full');
-  const headerTemplates = templates.filter(t => t.kind === 'header');
   const footerTemplates = templates.filter(t => t.kind === 'footer');
+  const sigVariants = sigAccount?.signatures ?? [];
+  const hdrVariants = sigAccount?.headers ?? [];
+  const variantLabel = (r: { source: string | null; variant: number | null; name?: string }, none: string) =>
+    !r.source ? none : r.source === 'custom' ? 'Eigenes HTML' : `${r.name ?? 'Variante ' + r.variant}${r.source === 'account' ? ' (Standard)' : ''}`;
   const account = accounts.find(a => a.id === accountId);
 
   return (
@@ -655,9 +672,9 @@ export function DraftEditor() {
           {step === 2 && (
             <div className="step-panel">
               <div className="mail-structure" aria-label="Aktueller E-Mail-Aufbau">
-                <a href="#draft-header" className={headerMode !== 'none' ? 'active' : ''}>
+                <a href="#draft-header" className={header.source ? 'active' : ''}>
                   <span>Header</span>
-                  <strong>{headerMode === 'template' ? (headerTemplates.find(t => t.id === headerId)?.name || 'Vorlage wählen') : headerMode === 'custom' ? 'Eigenes HTML' : 'Ohne Header'}</strong>
+                  <strong>{variantLabel(header, 'Ohne Header')}</strong>
                 </a>
                 <a href="#draft-body" className={html.trim() ? 'active' : ''}>
                   <span>Body</span>
@@ -665,12 +682,20 @@ export function DraftEditor() {
                 </a>
                 <a href="#draft-signature" className={signature.source ? 'active' : ''}>
                   <span>Signatur</span>
-                  <strong>{signature.source === 'account' ? 'Vom Postfach' : signature.source === 'custom' ? 'Eigene' : 'Ohne Signatur'}</strong>
+                  <strong>{variantLabel(signature, 'Ohne Signatur')}</strong>
                 </a>
-                <a href="#draft-footer" className={footerMode !== 'none' ? 'active' : ''}>
-                  <span>Footer</span>
-                  <strong>{footerMode === 'template' ? (footerTemplates.find(t => t.id === footerId)?.name || 'Vorlage wählen') : footerMode === 'custom' ? 'Eigenes HTML' : 'Ohne Footer'}</strong>
-                </a>
+                {draft.quote_html && (
+                  <a href="#draft-signature" className="active">
+                    <span>Zitat</span>
+                    <strong>Originalmail</strong>
+                  </a>
+                )}
+                {footerMode !== 'none' && (
+                  <a href="#draft-footer" className="active">
+                    <span>Fußzeile (alt)</span>
+                    <strong>{footerMode === 'template' ? (footerTemplates.find(t => t.id === footerId)?.name || 'Vorlage') : 'Eigenes HTML'}</strong>
+                  </a>
+                )}
               </div>
 
               <div className="card" id="draft-body">
@@ -760,37 +785,33 @@ export function DraftEditor() {
               <div className="card" id="draft-header">
                 <h2>Header</h2>
                 <div className="muted small" style={{ marginBottom: 10 }}>
-                  Wird zusätzlich <strong>über</strong> deinen Inhalt gelegt. Vollständige Vorlagen bringen ihren Kopfbereich
-                  bereits mit — dann hier „Ohne Header“ lassen und den Kopf oben direkt im Inhalt bearbeiten.
+                  Steht <strong>über</strong> deinem Text. Varianten und eigene Daten pflegst du am Postfach unter{' '}
+                  <Link to={ROUTES.manage.accounts}>Konten → Header</Link>. Bei Antworten gibt es nur einen Header,
+                  wenn du hier ausdrücklich einen wählst.
                 </div>
                 <div className="opt-row">
-                  <button className={'opt-tile' + (headerMode === 'none' ? ' active' : '')} onClick={() => setHeaderMode('none')}>
-                    Ohne Header<small>Nur der Inhalt</small>
+                  <button className={'opt-tile' + (hdrMode === 'auto' ? ' active' : '')} onClick={() => setHdrMode('auto')}>
+                    Standard
+                    <small>{!sigAccount ? 'Kein Absender gewählt'
+                      : isReplyDraft ? 'Bei Antworten ohne'
+                        : hdrVariants.find(v => v.slot === sigAccount.header_default)?.name ?? 'Postfach hat keinen'}</small>
                   </button>
-                  <button className={'opt-tile' + (headerMode === 'template' ? ' active' : '')} onClick={() => setHeaderMode('template')}>
-                    Vorlage<small>{headerTemplates.length} verfügbar</small>
+                  {hdrVariants.map(v => (
+                    <button key={v.slot} className={'opt-tile' + (hdrMode === 'variant' && hdrVariant === v.slot ? ' active' : '')}
+                      onClick={() => { setHdrMode('variant'); setHdrVariant(v.slot); }}>
+                      {v.name}<small>Variante {v.slot}</small>
+                    </button>
+                  ))}
+                  <button className={'opt-tile' + (hdrMode === 'none' ? ' active' : '')} onClick={() => setHdrMode('none')}>
+                    Ohne Header<small>Nur für diesen Entwurf</small>
                   </button>
-                  <button className={'opt-tile' + (headerMode === 'custom' ? ' active' : '')} onClick={() => setHeaderMode('custom')}>
-                    Eigenes HTML<small>Nur für diesen Entwurf</small>
-                  </button>
+                  {(hdrMode === 'custom' || headerCustom) && (
+                    <button className={'opt-tile' + (hdrMode === 'custom' ? ' active' : '')} onClick={() => setHdrMode('custom')}>
+                      Eigenes HTML<small>Nur für diesen Entwurf</small>
+                    </button>
+                  )}
                 </div>
-                {headerMode === 'template' && (
-                  headerTemplates.length === 0
-                    ? <div className="muted small" style={{ marginTop: 10 }}>Keine Header-Vorlagen. Unter <Link to={ROUTES.email.templates}>Vorlagen</Link> anlegen.</div>
-                    : <div className="tpl-grid">
-                        {headerTemplates.map(t => (
-                          <button key={t.id} className={'tpl-card' + (headerId === t.id ? ' sel' : '')}
-                            onClick={() => setHeaderId(headerId === t.id ? '' : t.id)}>
-                            <span className="tpl-thumb">
-                              <iframe tabIndex={-1} title={t.name} srcDoc={renderTile(t)} sandbox="" loading="lazy" scrolling="no" />
-                            </span>
-                            <span className="tpl-meta"><span className="title">{t.name}</span><span className="sub">Header-Baustein</span></span>
-                            {headerId === t.id && <span className="tpl-check"><Icon name="check" size={13} /></span>}
-                          </button>
-                        ))}
-                      </div>
-                )}
-                {headerMode === 'custom' && (
+                {hdrMode === 'custom' && (
                   <textarea rows={5} style={{ marginTop: 10 }} value={headerCustom} placeholder="<div>…Header-HTML…</div>"
                     onChange={e => setHeaderCustom(e.target.value)} />
                 )}
@@ -799,21 +820,32 @@ export function DraftEditor() {
               <div className="card" id="draft-signature">
                 <h2>Signatur</h2>
                 <div className="muted small" style={{ marginBottom: 10 }}>
-                  Kommt automatisch unter deinen Text{draft.reply_message_id || draft.in_reply_to ? ' (über das Zitat)' : ''}.
-                  Die feste Signatur pflegst du am Postfach unter <Link to={ROUTES.manage.accounts}>Konten → Signatur</Link>.
+                  Kommt direkt unter deinen Text{isReplyDraft ? ' – über das Zitat der Originalmail' : ''}, mit deinen eigenen
+                  Daten. Varianten pflegst du am Postfach unter <Link to={ROUTES.manage.accounts}>Konten → Signatur</Link>.
                 </div>
                 <div className="opt-row">
                   <button className={'opt-tile' + (sigMode === 'auto' ? ' active' : '')} onClick={() => setSigMode('auto')}>
-                    Vom Postfach
+                    Standard
                     <small>{!sigAccount ? 'Kein Absender gewählt'
-                      : !sigAccount.has_signature ? 'Postfach hat keine'
-                        : sigMode === 'auto' && !signature.source ? 'Für diesen Mail-Typ aus' : sigAccount.name}</small>
+                      : sigAccount.signature_default == null ? 'Postfach hat keine'
+                        : sigMode === 'auto' && !signature.source ? 'Für diesen Mail-Typ aus'
+                          : sigVariants.find(v => v.slot === sigAccount.signature_default)?.name}</small>
                   </button>
+                  {sigVariants.map(v => (
+                    <button key={v.slot} className={'opt-tile' + (sigMode === 'variant' && sigVariant === v.slot ? ' active' : '')}
+                      onClick={() => { setSigMode('variant'); setSigVariant(v.slot); }}>
+                      {v.name}<small>Variante {v.slot}</small>
+                    </button>
+                  ))}
                   <button className={'opt-tile' + (sigMode === 'none' ? ' active' : '')} onClick={() => setSigMode('none')}>
                     Ohne Signatur<small>Nur für diesen Entwurf</small>
                   </button>
                   <button className={'opt-tile' + (sigMode === 'custom' ? ' active' : '')}
-                    onClick={() => { if (!sigCustom && sigAccount?.signature_html) setSigCustom(sigAccount.signature_html); setSigMode('custom'); }}>
+                    onClick={() => {
+                      const base = sigVariants.find(v => v.slot === (sigMode === 'variant' ? sigVariant : sigAccount?.signature_default));
+                      if (!sigCustom && base) setSigCustom(base.html);
+                      setSigMode('custom');
+                    }}>
                     Eigene<small>Nur für diesen Entwurf</small>
                   </button>
                 </div>
@@ -824,49 +856,28 @@ export function DraftEditor() {
                 {signature.html && (
                   <div className="sig-inline">
                     <iframe tabIndex={-1} title="Signatur" sandbox=""
-                      srcDoc={wrapPreviewHtml(personalize(signature.html, galleryVars))} />
+                      srcDoc={wrapPreviewHtml(personalize(fillSender(signature.html, sigAccount), galleryVars))} />
+                  </div>
+                )}
+                {draft.quote_html && (
+                  <div className="muted small" style={{ marginTop: 10 }}>
+                    Das Zitat der Originalmail hängt der Server unter die Signatur (im Text-Teil mit „&gt; “).
                   </div>
                 )}
               </div>
 
-              <div className="card" id="draft-footer">
-                <h2>Footer</h2>
-                <div className="muted small" style={{ marginBottom: 10 }}>
-                  Wird zusätzlich <strong>unter</strong> deinen Inhalt gelegt. Vollständige Vorlagen bringen ihren Fußbereich
-                  bereits mit — dann hier „Ohne Footer“ lassen und den Fuß unten direkt im Inhalt bearbeiten.
-                </div>
-                <div className="opt-row">
-                  <button className={'opt-tile' + (footerMode === 'none' ? ' active' : '')} onClick={() => setFooterMode('none')}>
-                    Ohne Footer<small>Nur der Inhalt</small>
-                  </button>
-                  <button className={'opt-tile' + (footerMode === 'template' ? ' active' : '')} onClick={() => setFooterMode('template')}>
-                    Vorlage<small>{footerTemplates.length} verfügbar</small>
-                  </button>
-                  <button className={'opt-tile' + (footerMode === 'custom' ? ' active' : '')} onClick={() => setFooterMode('custom')}>
-                    Eigenes HTML<small>Nur für diesen Entwurf</small>
+              {footerMode !== 'none' && (
+                <div className="card" id="draft-footer">
+                  <h2>Fußzeile (alt)</h2>
+                  <div className="muted small" style={{ marginBottom: 10 }}>
+                    Dieser Entwurf trägt noch eine Fußzeile aus einer Vorlage. Eigene Kontaktdaten gehören heute in die
+                    Signatur des Postfachs – die Fußzeile kannst du entfernen.
+                  </div>
+                  <button className="btn danger sm" onClick={() => { setFooterMode('none'); setFooterCustom(''); setFooterId(''); }}>
+                    <Icon name="trash" size={13} /> Fußzeile entfernen
                   </button>
                 </div>
-                {footerMode === 'template' && (
-                  footerTemplates.length === 0
-                    ? <div className="muted small" style={{ marginTop: 10 }}>Keine Footer-Vorlagen. Unter <Link to={ROUTES.email.templates}>Vorlagen</Link> anlegen.</div>
-                    : <div className="tpl-grid">
-                        {footerTemplates.map(t => (
-                          <button key={t.id} className={'tpl-card' + (footerId === t.id ? ' sel' : '')}
-                            onClick={() => setFooterId(footerId === t.id ? '' : t.id)}>
-                            <span className="tpl-thumb">
-                              <iframe tabIndex={-1} title={t.name} srcDoc={renderTile(t)} sandbox="" loading="lazy" scrolling="no" />
-                            </span>
-                            <span className="tpl-meta"><span className="title">{t.name}</span><span className="sub">Footer-Baustein</span></span>
-                            {footerId === t.id && <span className="tpl-check"><Icon name="check" size={13} /></span>}
-                          </button>
-                        ))}
-                      </div>
-                )}
-                {footerMode === 'custom' && (
-                  <textarea rows={5} style={{ marginTop: 10 }} value={footerCustom} placeholder="<div>…Footer-HTML…</div>"
-                    onChange={e => setFooterCustom(e.target.value)} />
-                )}
-              </div>
+              )}
               <StepNav step={step} setStep={setStep} />
             </div>
           )}

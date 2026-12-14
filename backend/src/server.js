@@ -18,6 +18,7 @@ import { PIXEL_GIF, PIXEL_PATH, trackingBaseUrl, trackingReachable, opensEnabled
 import * as auth from './auth.js';
 import { installAuth, requireAdmin } from './auth-http.js';
 import { sendDraft, sendTestMail, renderPreview, verifyAccount, preflightDraft, renderSignaturePreview } from './mailer.js';
+import { PROFILE_FIELDS, MAX_VARIANTS, SIGNATURE_STARTERS, HEADER_STARTERS } from './sender.js';
 import { fetchContacts } from './carddav.js';
 import { parseVcf, contactsToVcf } from './vcard.js';
 import { fetchInbox, verifyImap, listMailboxes } from './imap.js';
@@ -350,8 +351,16 @@ function createApiDraft(body = {}) {
     account_id: accountId, subject, html, text,
     mode: body.mode === 'single' ? 'single' : 'batch',
     reply_to: body.reply_to || null,
-    header_template_id: body.header_template_id || null,
-    footer_template_id: body.footer_template_id || null,
+    // Header/Signatur: Standard des Postfachs, sonst Variante (1–3) oder null = ohne.
+    ...(body.header_variant !== undefined
+      ? (body.header_variant == null ? { header_mode: 'none' } : { header_mode: 'variant', header_variant: body.header_variant })
+      : {}),
+    ...(body.signature_variant !== undefined
+      ? (body.signature_variant == null ? { signature_mode: 'none' } : { signature_mode: 'variant', signature_variant: body.signature_variant })
+      : {}),
+    // Alt: Vorlage als Header bzw. zusätzliche Fußzeile – nur wenn angegeben.
+    ...(body.header_template_id ? { header_template_id: body.header_template_id } : {}),
+    ...(body.footer_template_id ? { footer_template_id: body.footer_template_id } : {}),
     recipients,
   });
   for (const attachment of attachments) db.addAttachment(draft.id, attachment);
@@ -530,17 +539,27 @@ app.put('/api/accounts/:id', requireAdmin, wrap((req, res) => {
   if (!a) return res.status(404).json({ error: 'not found' });
   res.json(a);
 }));
-// Signatur-Vorschau ohne Speichern (Konten-Seite, live beim Tippen).
+// Vorschau einer Signatur- oder Header-Variante ohne Speichern (Konten-Seite,
+// live beim Tippen). Body: { kind?: 'signature'|'header', html, text?, account?: {…Formularwerte, profile} }.
+// Auch ohne gespeichertes Konto (id 0 = neues Konto).
 app.post('/api/accounts/:id/signature/preview', wrap((req, res) => {
-  const a = db.getAccount(+req.params.id);
+  const id = +req.params.id;
+  const a = id ? db.getAccount(id) : {};
   if (!a) return res.status(404).json({ error: 'not found' });
-  const html = req.body?.html ?? a.signature_html ?? '';
   // Ungespeicherte Absenderdaten aus dem Formular gleich mit anwenden.
   const form = req.body?.account || {};
   const draftAccount = { ...a };
   for (const k of ['name', 'from_name', 'from_email', 'reply_to']) if (typeof form[k] === 'string') draftAccount[k] = form[k];
-  res.json(renderSignaturePreview(draftAccount, String(html), { brandId: req.body?.brand_id ? +req.body.brand_id : undefined }));
+  if (form.profile && typeof form.profile === 'object') draftAccount.profile = form.profile;
+  const kind = req.body?.kind === 'header' ? 'header' : 'signature';
+  res.json(renderSignaturePreview(draftAccount, { html: String(req.body?.html ?? ''), text: String(req.body?.text ?? '') },
+    { brandId: req.body?.brand_id ? +req.body.brand_id : undefined, kind }));
 }));
+// Absenderdaten-Felder und Startbausteine für Signatur/Header (Konten-Seite).
+app.get('/api/sender/meta', wrap((req, res) => res.json({
+  fields: PROFILE_FIELDS, max_variants: MAX_VARIANTS,
+  signature_starters: SIGNATURE_STARTERS, header_starters: HEADER_STARTERS,
+})));
 app.delete('/api/accounts/:id', requireAdmin, wrap((req, res) => res.json({ ok: db.deleteAccount(+req.params.id) })));
 app.post('/api/accounts/:id/duplicate', requireAdmin, wrap((req, res) => {
   const a = db.duplicateAccount(+req.params.id, req.body?.name);
@@ -707,6 +726,11 @@ app.post('/api/messages/:id/reply', wrap((req, res) => {
     quote: req.body?.quote !== false,
     replyAll: !!req.body?.reply_all,
     cc: req.body?.cc || [],
+    // Gleiche Wahl wie bei MCP reply_to_message: Variante 1–3, null = ohne.
+    ...(req.body?.signature_variant !== undefined
+      ? (req.body.signature_variant == null ? { signature_mode: 'none' } : { signature_mode: 'variant', signature_variant: req.body.signature_variant })
+      : {}),
+    ...(req.body?.header_variant != null ? { header_mode: 'variant', header_variant: req.body.header_variant } : {}),
   });
   res.json({ draft, to, cc, threaded });
 }));

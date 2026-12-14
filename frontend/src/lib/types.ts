@@ -20,15 +20,34 @@ export interface Account {
   imap_secure?: 0 | 1 | boolean | null;
   imap_username?: string | null;
   has_imap?: boolean;
-  default_header_template_id?: number | null;
-  default_footer_template_id?: number | null;
-  // Feste Signatur des Postfachs; hängt automatisch an jeden Entwurf.
-  signature_html?: string | null;
-  signature_new?: 0 | 1 | null;     // bei neuen Mails anhängen
-  signature_reply?: 0 | 1 | null;   // bei Antworten anhängen
+  // Eigene Absenderdaten ({{from_…}}) und je bis zu drei Signatur-/Header-
+  // Varianten (siehe backend/src/sender.js). *_default = Slot des Standards.
+  profile?: Record<string, string>;
+  signatures?: Variant[];
+  headers?: Variant[];
+  signature_default?: number | null;
+  header_default?: number | null;
+  signature_new?: 0 | 1 | null;     // Standard-Signatur bei neuen Mails
+  signature_reply?: 0 | 1 | null;   // Standard-Signatur bei Antworten
   has_signature?: boolean;
   created_at: string;
   has_password?: boolean;
+}
+
+/** Signatur- oder Header-Variante eines Postfachs. */
+export interface Variant {
+  slot: number;          // 1–3, stabil (Entwürfe merken sich den Slot)
+  name: string;
+  html: string;
+  text: string;          // Klartext-Fassung; leer = aus dem HTML erzeugt
+}
+
+/** Antwort von /api/sender/meta. */
+export interface SenderMeta {
+  fields: { key: string; label: string; hint?: string; multiline?: boolean }[];
+  max_variants: number;
+  signature_starters: (Omit<Variant, 'slot'> & { key: string })[];
+  header_starters: (Omit<Variant, 'slot'> & { key: string })[];
 }
 
 export interface Message {
@@ -106,8 +125,17 @@ export interface Draft {
   reply_message_id?: number | null;
   in_reply_to?: string | null;
   refs?: string | null;
-  // Signatur: null/'auto' = die des Postfachs, 'none' = ohne, 'custom' = signature_html.
-  signature_mode?: 'auto' | 'none' | 'custom' | null;
+  // Signatur: null/'auto' = Standard des Postfachs, 'none' = ohne,
+  // 'variant' = signature_variant, 'custom' = signature_html.
+  signature_mode?: 'auto' | 'none' | 'custom' | 'variant' | null;
+  signature_variant?: number | null;
+  // Header: null/'auto' = Standard des Postfachs (nur neue Mails), 'none',
+  // 'variant' = header_variant, 'custom' = header_html.
+  header_mode?: 'auto' | 'none' | 'custom' | 'variant' | null;
+  header_variant?: number | null;
+  // Antworten: Zitat der Originalmail, getrennt vom bearbeitbaren Text.
+  quote_html?: string | null;
+  quote_text?: string | null;
   signature_html?: string | null;
   account?: Account | null;
 }
