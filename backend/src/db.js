@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeUrl } from './net-guard.js';
 import { DATA_DIR, CONTENT_SEED_FILE, ACCOUNTS_SEED_FILE } from './paths.js';
-import { resolveSignature, resolveHeader, insertSignature, splitQuote, SIGNATURE_MODES, HEADER_MODES } from './signature.js';
+import { resolveSignature, resolveHeader, splitQuote, composeMail, SIGNATURE_MODES, HEADER_MODES } from './signature.js';
 import { quoteHtml, quoteText } from './quote.js';
-import { fillSender, normalizeProfile, normalizeVariants, SIGNATURE_STARTERS } from './sender.js';
+import { fillSender, normalizeProfile, normalizeVariants, brandProfile, SIGNATURE_STARTERS } from './sender.js';
 import { migrateKitHtml, legacyToSender } from './template-kit.js';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -269,6 +269,10 @@ for (const [table, col, def] of [
   // Antworten: Zitat der Originalmail getrennt vom bearbeitbaren Text (quote.js).
   ['drafts', 'quote_html', 'TEXT'],
   ['drafts', 'quote_text', 'TEXT'],
+  // Marke (Farben, Logo, Firmendaten): am Postfach der Standard, am Entwurf
+  // NULL = wie das Postfach, 0 = keine Marke, n = diese Marke.
+  ['accounts', 'brand_id', 'INTEGER'],
+  ['drafts', 'brand_id', 'INTEGER'],
 ]) {
   try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); }
   catch { /* column already exists */ }
@@ -408,7 +412,7 @@ export function trackingStats(draftId) {
 
 // ---- Account data access --------------------------------------------------
 export function listAccounts() {
-  return db.prepare('SELECT id, name, host, port, secure, username, from_name, from_email, reply_to, carddav_url, carddav_username, imap_host, imap_port, imap_secure, imap_username, signature_new, signature_reply, profile, signatures, headers, signature_default, header_default, created_at FROM accounts ORDER BY name').all()
+  return db.prepare('SELECT id, name, host, port, secure, username, from_name, from_email, reply_to, carddav_url, carddav_username, imap_host, imap_port, imap_secure, imap_username, signature_new, signature_reply, profile, signatures, headers, signature_default, header_default, brand_id, created_at FROM accounts ORDER BY name').all()
     .map(publicBlocks);
 }
 export function getAccount(id) {
@@ -431,6 +435,10 @@ function blockColumns(a, cur = {}) {
     const norm = normalizeVariants(list);
     let d = def === undefined ? cur[kind + '_default'] : (def == null || def === '' ? null : Number(def));
     if (d != null && !norm.some(v => v.slot === d)) d = norm[0]?.slot ?? null;
+    // Erste Variante eines Postfachs wird Standard – sonst taucht ein frisch
+    // angelegter Header (oder eine Signatur) in keinem Entwurf auf. „Kein
+    // Standard" bleibt möglich, sobald es schon Varianten gab.
+    if (d == null && norm.length && !normalizeVariants(cur[kind + 's']).length) d = norm[0].slot;
     return { json: JSON.stringify(norm), def: d };
   };
   const sig = a.signatures !== undefined ? variants(a.signatures, a.signature_default, 'signature')
@@ -445,8 +453,9 @@ function blockColumns(a, cur = {}) {
 }
 function saveBlockColumns(id, a, cur) {
   const b = blockColumns(a, cur);
-  db.prepare('UPDATE accounts SET profile=?, signatures=?, signature_default=?, headers=?, header_default=? WHERE id=?')
-    .run(b.profile, b.signatures, b.signature_default, b.headers, b.header_default, id);
+  const brand = a.brand_id !== undefined ? (a.brand_id ? Number(a.brand_id) : null) : (cur.brand_id ?? null);
+  db.prepare('UPDATE accounts SET profile=?, signatures=?, signature_default=?, headers=?, header_default=?, brand_id=? WHERE id=?')
+    .run(b.profile, b.signatures, b.signature_default, b.headers, b.header_default, brand, id);
 }
 export function createAccount(a) {
   // Die CardDAV-URL bekommt später das Passwort per Basic-Auth – kein internes Ziel.
@@ -524,8 +533,8 @@ export function duplicateAccount(id, newName) {
     a.imap_host, a.imap_port, a.imap_secure, a.imap_username, a.imap_password_enc,
     a.default_header_template_id, a.default_footer_template_id,
     a.signature_html, a.signature_new ?? 1, a.signature_reply ?? 1);
-  db.prepare('UPDATE accounts SET profile=?, signatures=?, signature_default=?, headers=?, header_default=? WHERE id=?')
-    .run(a.profile, a.signatures, a.signature_default, a.headers, a.header_default, r.lastInsertRowid);
+  db.prepare('UPDATE accounts SET profile=?, signatures=?, signature_default=?, headers=?, header_default=?, brand_id=? WHERE id=?')
+    .run(a.profile, a.signatures, a.signature_default, a.headers, a.header_default, a.brand_id ?? null, r.lastInsertRowid);
   return getAccountPublic(r.lastInsertRowid);
 }
 export function getAccountPublic(id) {
@@ -562,12 +571,9 @@ export function createDraft(d) {
   // zusätzliche Fußzeile. Nichts wird mehr still aus Vorlagen geerbt.
   const headerId = d.header_template_id || null;
   const footerId = d.footer_template_id || null;
-  // Standard-Marke vererben, wenn der Entwurf keine eigenen Variablen mitbringt.
-  let vars = d.vars;
-  if (vars == null) {
-    const def = getDefaultBrand();
-    if (def) vars = brandVars(def);
-  }
+  // Die Marke wird nicht mehr in vars kopiert, sondern beim Zusammensetzen
+  // aufgelöst (resolveDraftBrand): ohne Angabe die Marke des Postfachs.
+  const vars = d.vars;
   const varsJson = vars && typeof vars === 'object' ? JSON.stringify(vars) : (vars ?? null);
   const headerSnapshot = headerId ? (getTemplate(headerId)?.html || null) : (d.header_html || null);
   const footerSnapshot = footerId ? (getTemplate(footerId)?.html || null) : (d.footer_html || null);
@@ -582,6 +588,7 @@ export function createDraft(d) {
   const headerMode = d.header_mode !== undefined ? d.header_mode
     : d.header_template_id ? 'custom' : d.header_template_id === null ? 'none' : null;
   saveDraftChoice(id, { ...d, header_mode: headerMode }, {});
+  if (d.brand_id !== undefined) setDraftBrand(id, d.brand_id);
   if (Array.isArray(d.recipients)) addRecipients(id, d.recipients);
   return getDraft(id);
 }
@@ -616,7 +623,50 @@ export function updateDraft(id, d) {
     patch.header_mode = d.header_template_id ? 'custom' : 'none';
   }
   saveDraftChoice(id, patch, cur);
+  if (d.brand_id !== undefined) setDraftBrand(id, d.brand_id);
   return getDraft(id);
+}
+
+/**
+ * Marke am Entwurf: null = wie das Postfach, 0 = keine, n = diese Marke.
+ * Alte, in vars kopierte Markenwerte fliegen dabei raus – sonst würden sie
+ * die gewählte Marke überdecken. Eigene Variablen bleiben.
+ */
+export function setDraftBrand(id, brandId) {
+  const v = brandId == null || brandId === '' ? null : Number(brandId);
+  if (v && !getBrand(v)) throw new Error(`Marke ${v} nicht gefunden`);
+  const cur = db.prepare('SELECT vars FROM drafts WHERE id=?').get(id);
+  let vars = {};
+  try { vars = cur?.vars ? JSON.parse(cur.vars) : {}; } catch { /* egal */ }
+  const own = stripBrandVars(vars);
+  db.prepare('UPDATE drafts SET brand_id=?, vars=? WHERE id=?').run(v, Object.keys(own).length ? JSON.stringify(own) : null, id);
+}
+
+/** Schlüssel, die eine Marke setzt (alle Marken zusammen, plus brand_*). */
+function brandKeySet() {
+  const keys = new Set();
+  for (const b of listBrands()) for (const k of Object.keys(brandVars(b))) keys.add(k);
+  return keys;
+}
+/** Markenwerte aus Entwurfs-Variablen entfernen. */
+export function stripBrandVars(vars) {
+  const keys = brandKeySet();
+  return Object.fromEntries(Object.entries(vars || {}).filter(([k]) => !k.startsWith('brand_') && !keys.has(k)));
+}
+
+/** Welche Marke gilt für den Entwurf? Entwurf (0 = keine) → Postfach → Standardmarke. */
+export function resolveDraftBrand(draft, account = draft?.account_id ? getAccount(draft.account_id) : null) {
+  const own = draft?.brand_id;
+  if (own === 0) return null;
+  if (own) return getBrand(own);
+  if (account?.brand_id) return getBrand(account.brand_id) || getDefaultBrand();
+  return getDefaultBrand();
+}
+
+/** Konto für die Absenderwerte: Firmendaten der Marke als Rückfall für leere eigene Felder. */
+export function senderAccount(account, brand) {
+  if (!account) return account;
+  return { ...account, brand_profile: brandProfile(brand?.vars) };
 }
 /** Varianten-Wahl und Zitat am Entwurf speichern (undefined = unverändert). */
 function saveDraftChoice(id, d, cur) {
@@ -629,25 +679,29 @@ function saveDraftChoice(id, d, cur) {
     slot(d.header_variant, cur.header_variant),
     keep(d.quote_html, cur.quote_html), keep(d.quote_text, cur.quote_text), id);
 }
-// Setzt Header/Footer-HTML um den Body (für Vorschau & Versand).
-// Der beim Auswählen gespeicherte Snapshot hat Vorrang. Dadurch verändern
-// spätere Template-Edits oder Löschungen keine bestehenden Entwürfe.
-export function composeDraftHtml(draft) {
-  const account = draft?.account_id ? getAccount(draft.account_id) : null;
-  const headerHtml = resolveHeader(draft, account).html;
-  // Fußzeile nur noch für alte Entwürfe bzw. ausdrücklich gesetzte Vorlage.
-  const footer = !draft.footer_html && draft.footer_template_id ? getTemplate(draft.footer_template_id) : null;
-  const footerHtml = draft.footer_html || footer?.html || '';
-  // Reihenfolge wie in jedem Mailprogramm: Text → Signatur → Zitat.
-  const body = insertSignature(draft.html || '', resolveSignature(draft, account).html)
-    + (draft.quote_html ? '\n' + draft.quote_html : '');
+// Setzt Header, Signatur, Zitat und (alte) Fußzeile um den Body – für
+// Vorschau, Test und Versand. Gerüst und Reihenfolge: composeMail().
+// account: optional (Vorschau mit ungespeicherten Formularwerten).
+export function composeDraftHtml(draft, account = draft?.account_id ? getAccount(draft.account_id) : null) {
+  const html = composeMail({
+    header: resolveHeader(draft, account).html,
+    body: draft.html || '',
+    signature: resolveSignature(draft, account),
+    quote: draft.quote_html || '',
+    legacyFooter: legacyFooterHtml(draft),
+  });
   // Absender-Werte ({{from_…}}) jetzt, Empfänger-Werte danach per personalize.
-  return fillSender((headerHtml ? headerHtml + '\n' : '') + body + (footerHtml ? '\n' + footerHtml : ''), account, 'html');
+  return fillSender(html, senderAccount(account, resolveDraftBrand(draft, account)), 'html');
+}
+
+/** Alte Fußzeile am Entwurf (Snapshot, sonst die Vorlage); '' wenn keine. */
+export function legacyFooterHtml(draft) {
+  if (draft?.footer_html) return draft.footer_html;
+  return draft?.footer_template_id ? (getTemplate(draft.footer_template_id)?.html || '') : '';
 }
 
 /** Header, der für diesen Entwurf gilt (roh, Absender-Platzhalter noch drin). */
-export function draftHeader(draft) {
-  const account = draft?.account_id ? getAccount(draft.account_id) : null;
+export function draftHeader(draft, account = draft?.account_id ? getAccount(draft.account_id) : null) {
   return resolveHeader(draft, account);
 }
 
@@ -663,8 +717,7 @@ function normSignature(mode, html) {
  * gelesen, damit eine Änderung am Postfach auch offene Entwürfe erreicht.
  * @returns {{ html: string, source: 'account'|'custom'|null }}
  */
-export function draftSignature(draft) {
-  const account = draft?.account_id ? getAccount(draft.account_id) : null;
+export function draftSignature(draft, account = draft?.account_id ? getAccount(draft.account_id) : null) {
   return resolveSignature(draft, account);
 }
 export function addRecipients(draftId, recipients) {
@@ -777,8 +830,8 @@ export function duplicateDraft(id) {
     d.header_template_id, d.footer_template_id, d.header_html, d.footer_html,
     d.reply_message_id, d.in_reply_to, d.refs, d.signature_mode ?? null, d.signature_html ?? null);
   const newId = r.lastInsertRowid;
-  db.prepare('UPDATE drafts SET signature_variant=?, header_mode=?, header_variant=?, quote_html=?, quote_text=? WHERE id=?')
-    .run(d.signature_variant ?? null, d.header_mode ?? null, d.header_variant ?? null, d.quote_html ?? null, d.quote_text ?? null, newId);
+  db.prepare('UPDATE drafts SET signature_variant=?, header_mode=?, header_variant=?, quote_html=?, quote_text=?, brand_id=? WHERE id=?')
+    .run(d.signature_variant ?? null, d.header_mode ?? null, d.header_variant ?? null, d.quote_html ?? null, d.quote_text ?? null, d.brand_id ?? null, newId);
   addRecipients(newId, d.recipients.map(x => ({ email: x.email, name: x.name, kind: x.kind, vars: x.vars ?? undefined })));
   return getDraft(newId);
 }
@@ -1113,7 +1166,12 @@ export function setDefaultBrand(id) {
   db.prepare('UPDATE brands SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END').run(id);
   return getBrand(id);
 }
-export function deleteBrand(id) { return db.prepare('DELETE FROM brands WHERE id=?').run(id).changes > 0; }
+export function deleteBrand(id) {
+  // Verweise lösen: Postfächer fallen auf die Standardmarke zurück, Entwürfe auf die des Postfachs.
+  db.prepare('UPDATE accounts SET brand_id=NULL WHERE brand_id=?').run(id);
+  db.prepare('UPDATE drafts SET brand_id=NULL WHERE brand_id=?').run(id);
+  return db.prepare('DELETE FROM brands WHERE id=?').run(id).changes > 0;
+}
 // Marken-Variablen inkl. brand_logo-URL (falls Logo gesetzt) – für apply-brand & Default-Vererbung.
 export function brandVars(brand) {
   if (!brand) return {};
@@ -1757,6 +1815,96 @@ export function migrateSenderBlocks() {
   return stats;
 }
 migrateSenderBlocks();
+
+/**
+ * Einmalig nach migrateSenderBlocks (Schlüssel migration.sender_blocks_v2):
+ *   1) Varianten der Postfächer bekommen ihre Position ausdrücklich
+ *      gespeichert (Layout-Bausteine mit 100%-Tabelle → 'footer', sonst
+ *      'inline'), damit die Oberfläche sie zeigt und man sie umstellen kann.
+ *   2) Offene Entwürfe, an denen noch eine alte Fußzeile hängt, obwohl eine
+ *      Signatur gilt: Fußzeile weg. Sie war meist genau der Baustein, aus dem
+ *      die Signatur migriert wurde (Entwurf 140: doppelte Signatur). Ohne
+ *      geltende Signatur bleibt sie – dann ist sie das Einzige, was der
+ *      Entwurf unten hat.
+ *   3) Offene Entwürfe mit in vars kopierten Markenwerten: Verweis auf die
+ *      Marke (brand_id) statt Kopie, damit die Marke des Postfachs gilt.
+ *   4) Offene Entwürfe mit eigenem Header, der wortgleich eine Header-Variante
+ *      des Postfachs ist: auf diese Variante umstellen (Standard → 'auto'),
+ *      damit Änderungen am Postfach ankommen.
+ * Sichtbar ändert sich an der gerenderten Mail nur, dass die doppelte
+ * Fußzeile wegfällt – die unterdrückt composeMail() ohnehin.
+ */
+export function migrateSenderBlocksV2() {
+  const KEY = 'migration.sender_blocks_v2';
+  if (db.prepare('SELECT 1 FROM settings WHERE key=?').get(KEY)) return null;
+  const stats = { accounts: 0, footers: 0, headers: 0, brands: 0 };
+  const same = (x, y) => String(x || '').replace(/\s+/g, ' ').trim() === String(y || '').replace(/\s+/g, ' ').trim();
+  db.exec('BEGIN');
+  try {
+    const accounts = new Map();
+    for (const a of db.prepare('SELECT * FROM accounts').all()) {
+      const sigs = JSON.stringify(normalizeVariants(a.signatures));
+      const heads = JSON.stringify(normalizeVariants(a.headers));
+      if (a.signatures != null && sigs !== a.signatures || a.headers != null && heads !== a.headers) {
+        db.prepare('UPDATE accounts SET signatures=?, headers=? WHERE id=?').run(
+          a.signatures != null ? sigs : null, a.headers != null ? heads : null, a.id);
+        stats.accounts++;
+      }
+      accounts.set(a.id, { ...a, signatures: sigs, headers: heads });
+    }
+    const drafts = db.prepare(`SELECT * FROM drafts WHERE status NOT IN ('sent','partial','sending')`).all();
+    // Marke: früher wurden ihre Werte in drafts.vars kopiert. Passt der Satz
+    // vollständig zu einer Marke, wird daraus ein Verweis (Standardmarke →
+    // „wie das Postfach", andere → ausdrücklich gewählt) und die Kopie fliegt
+    // raus. Sonst bleibt alles, wie es ist (dann gewinnen die eigenen Werte).
+    const brands = listBrands().map(b => ({ b, v: brandVars(b) }));
+    for (const d of drafts) {
+      if (d.brand_id != null || !d.vars) continue;
+      let vars; try { vars = JSON.parse(d.vars) || {}; } catch { continue; }
+      // Treffer = alle eigenen (nicht leeren) Werte der Marke stehen gleich in vars.
+      // Abgeleitete Palettenwerte zählen nicht mit – die können aus älteren
+      // Versionen anders berechnet sein; sie fliegen trotzdem mit raus.
+      const hit = brands
+        .map(x => ({ ...x, own: Object.entries(x.b.vars || {}).filter(([, val]) => val !== '' && val != null) }))
+        .filter(x => x.own.length && x.own.every(([k, val]) => vars[k] === val))
+        .sort((x, y) => y.own.length - x.own.length)[0];
+      if (!hit) continue;
+      const own = Object.fromEntries(Object.entries(vars).filter(([k]) =>
+        !(k in hit.v) && !(k in (hit.b.vars || {})) && !k.startsWith('brand_')));
+      db.prepare('UPDATE drafts SET vars=?, brand_id=? WHERE id=?').run(
+        Object.keys(own).length ? JSON.stringify(own) : null, hit.b.is_default ? null : hit.b.id, d.id);
+      d.vars = Object.keys(own).length ? JSON.stringify(own) : null;
+      stats.brands++;
+    }
+    for (const d of drafts) {
+      const a = accounts.get(d.account_id);
+      if (!a) continue;
+      if ((d.footer_html || d.footer_template_id) && resolveSignature(d, a).html) {
+        db.prepare('UPDATE drafts SET footer_template_id=NULL, footer_html=NULL WHERE id=?').run(d.id);
+        stats.footers++;
+      }
+      if ((d.header_mode === 'custom' || !d.header_mode) && d.header_html) {
+        const v = normalizeVariants(a.headers).find(x => same(x.html, d.header_html) || same(x.html, legacyToSender(d.header_html)));
+        if (v) {
+          const isDefault = v.slot === a.header_default && !d.reply_message_id && !d.in_reply_to;
+          db.prepare('UPDATE drafts SET header_template_id=NULL, header_html=NULL, header_mode=?, header_variant=? WHERE id=?')
+            .run(isDefault ? null : 'variant', isDefault ? null : v.slot, d.id);
+          stats.headers++;
+        }
+      }
+    }
+    db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(KEY, JSON.stringify({ at: new Date().toISOString(), ...stats }));
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  if (stats.accounts || stats.footers || stats.headers || stats.brands) {
+    console.error(`[migration] Signatur-Position: ${stats.accounts} Postfächer, ${stats.footers} alte Fußzeilen entfernt, ${stats.headers} Header auf Varianten umgestellt, ${stats.brands} Entwürfe mit Marken-Verweis statt Kopie`);
+  }
+  return stats;
+}
+migrateSenderBlocksV2();
 
 // ---- GitHub: Verbindungen & Repos an Kontakten ----------------------------
 // Das Token wird wie SMTP-Passwörter verschlüsselt (token_enc) und NIE ausgeliefert.

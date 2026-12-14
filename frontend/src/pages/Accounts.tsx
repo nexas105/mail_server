@@ -5,11 +5,13 @@ import { confirmDialog, promptDialog } from '../components/Dialog';
 import { Icon } from '../components/Icon';
 import { Menu } from '../components/Menu';
 import { getSettings, setDefaultAccount } from '../lib/settings';
-import type { Account, SenderMeta, Template, Variant } from '../lib/types';
+import type { Account, Brand, SenderMeta, Template, Variant } from '../lib/types';
+import { brandSwatch } from '../lib/brandPalette';
+import { ROUTES } from '../lib/routes';
+import { Link } from 'react-router-dom';
 import type { HtmlEditorHandle } from '../components/HtmlEditor';
 import { wrapPreviewHtml } from '../lib/emailShell';
-import { hasContent } from '../lib/signature';
-import { SENDER_PLACEHOLDERS, nextFreeSlot, MAX_VARIANTS } from '../lib/sender';
+import { SENDER_PLACEHOLDERS, nextFreeSlot, MAX_VARIANTS, POSITION_LABEL, detectPosition, brandProfile, type Position } from '../lib/sender';
 
 const HtmlEditor = lazy(() => import('../components/HtmlEditor').then(m => ({ default: m.HtmlEditor })));
 
@@ -35,6 +37,7 @@ interface Form {
   signatures: Variant[]; signature_default: number | null;
   headers: Variant[]; header_default: number | null;
   signature_new: boolean; signature_reply: boolean;
+  brand_id: number | null;
 }
 
 const EMPTY: Form = {
@@ -43,7 +46,7 @@ const EMPTY: Form = {
   carddav_url: '', carddav_username: '', carddav_password: '',
   imap_host: '', imap_port: 993, imap_secure: true, imap_username: '', imap_password: '',
   profile: {}, signatures: [], signature_default: null, headers: [], header_default: null,
-  signature_new: true, signature_reply: true,
+  signature_new: true, signature_reply: true, brand_id: null,
 };
 
 const toForm = (a: Account): Form => ({
@@ -59,9 +62,10 @@ const toForm = (a: Account): Form => ({
   headers: (a.headers ?? []).map(v => ({ ...v })), header_default: a.header_default ?? null,
   signature_new: a.signature_new !== 0,
   signature_reply: a.signature_reply !== 0,
+  brand_id: a.brand_id ?? null,
 });
 
-type Section = 'sender' | 'profile' | 'signature' | 'header' | 'inbox' | 'contacts';
+type Section = 'sender' | 'identity' | 'inbox' | 'contacts';
 type Probe = { state: 'busy' | 'ok' | 'err'; message?: string; at?: number };
 type Selection = number | 'new' | null;
 
@@ -72,6 +76,7 @@ export function Accounts() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [meta, setMeta] = useState<SenderMeta | null>(null);
+  const [brands, setBrands] = useState<Brand[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Selection>(null);
@@ -99,6 +104,7 @@ export function Accounts() {
     }).catch(() => setLoading(false));
     api<Template[]>('/templates').then(setTemplates).catch(() => {});
     api<SenderMeta>('/sender/meta').then(setMeta).catch(() => {});
+    api<Brand[]>('/brands').then(setBrands).catch(() => {});
     getSettings().then(s => setDefaultId(s.default_account_id ?? null)).catch(() => {});
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -123,6 +129,12 @@ export function Accounts() {
   const set = <K extends keyof Form>(k: K, v: Form[K]) => {
     setForm(f => ({ ...f, [k]: v }));
     if (errors[k]) setErrors(e => ({ ...e, [k]: undefined }));
+  };
+
+  /** Vom Editor nur umformatiert: Formular und Ausgangsstand gleich setzen (sonst „ungespeichert" ohne Änderung). */
+  const normalize = (kind: 'signatures' | 'headers', slot: number, html: string) => {
+    const fix = (f: Form) => ({ ...f, [kind]: f[kind].map(v => (v.slot === slot ? { ...v, html } : v)) });
+    setForm(fix); setBaseline(fix);
   };
 
   /** Verschlüsselung und Port gehören zusammen – sonst tippt man ewig aneinander vorbei. */
@@ -180,6 +192,7 @@ export function Accounts() {
       signatures: form.signatures, signature_default: form.signature_default,
       headers: form.headers, header_default: form.header_default,
       signature_new: form.signature_new, signature_reply: form.signature_reply,
+      brand_id: form.brand_id,
     };
     if (form.password) body.password = form.password;
     if (form.carddav_password) body.carddav_password = form.carddav_password;
@@ -274,10 +287,8 @@ export function Accounts() {
   }, [accounts, query]);
 
   const sections: { key: Section; label: string; icon: 'mail' | 'inbox' | 'users' | 'template' | 'edit'; on?: boolean }[] = [
-    { key: 'sender', label: 'Absender', icon: 'mail' },
-    { key: 'profile', label: 'Eigene Daten', icon: 'users', on: Object.values(form.profile).some(v => v.trim()) },
-    { key: 'signature', label: 'Signatur', icon: 'edit', on: form.signature_default != null },
-    { key: 'header', label: 'Header', icon: 'template', on: form.header_default != null },
+    { key: 'sender', label: 'Postfach & Server', icon: 'mail' },
+    { key: 'identity', label: 'Absender & Signatur', icon: 'edit', on: form.signature_default != null || Object.values(form.profile).some(v => v.trim()) },
     { key: 'inbox', label: 'Empfang', icon: 'inbox', on: !!form.imap_host.trim() },
     { key: 'contacts', label: 'Kontakte', icon: 'users', on: !!form.carddav_url.trim() },
   ];
@@ -316,7 +327,7 @@ export function Accounts() {
           </button>
         </div>
       ) : (
-        <div className="acct-grid">
+        <div className={'acct-grid' + (section === 'identity' ? ' wide' : '')}>
           {/* ---------------------------------------------------- Liste */}
           <div className="acct-list">
             {isNew && (
@@ -353,6 +364,7 @@ export function Accounts() {
                       <Cap label="IMAP" on={!!a.has_imap} probe={imap} />
                       <Cap label="CardDAV" on={!!a.has_carddav} />
                     </div>
+                    <SenderSummary a={a} brands={brands} />
                   </div>
                   <button
                     className={'flag-btn' + (defaultId === a.id ? ' flagged' : '')}
@@ -488,26 +500,11 @@ export function Accounts() {
                   </>
                 )}
 
-                {section === 'profile' && (
-                  <ProfileSection form={form} meta={meta} onProfile={v => set('profile', v)} />
-                )}
-
-                {section === 'signature' && (
-                  <VariantSection
-                    kind="signature" accountId={isNew ? 0 : current?.id ?? 0} form={form} meta={meta}
-                    templates={templates.filter(t => t.kind === 'footer')}
-                    list={form.signatures} def={form.signature_default}
-                    onList={v => set('signatures', v)} onDefault={v => set('signature_default', v)}
-                    onNew={v => set('signature_new', v)} onReply={v => set('signature_reply', v)}
-                  />
-                )}
-
-                {section === 'header' && (
-                  <VariantSection
-                    kind="header" accountId={isNew ? 0 : current?.id ?? 0} form={form} meta={meta}
-                    templates={templates.filter(t => t.kind === 'header')}
-                    list={form.headers} def={form.header_default}
-                    onList={v => set('headers', v)} onDefault={v => set('header_default', v)}
+                {section === 'identity' && (
+                  <IdentitySection
+                    key={isNew ? 'new' : String(current?.id)}
+                    accountId={isNew ? 0 : current?.id ?? 0} form={form} meta={meta} templates={templates} set={set} brands={brands}
+                    normalize={normalize}
                   />
                 )}
 
@@ -597,16 +594,220 @@ export function Accounts() {
   );
 }
 
-/* ------------------------------------------------------------- Eigene Daten */
+/* ------------------------------------------------- Absender & Signatur */
+
+/** Angaben, deren Fehlen man in der Übersicht sehen soll (Name/E-Mail haben Rückfallwerte). */
+const KEY_FIELDS: { key: string; label: string }[] = [
+  { key: 'firma', label: 'Firma' }, { key: 'telefon', label: 'Telefon' }, { key: 'adresse', label: 'Anschrift' },
+  { key: 'website', label: 'Website' }, { key: 'impressum_url', label: 'Impressum' }, { key: 'datenschutz_url', label: 'Datenschutz' },
+];
+const missingFields = (profile: Record<string, string> | null | undefined) =>
+  KEY_FIELDS.filter(f => !(profile?.[f.key] ?? '').trim()).map(f => f.label);
+
+/** Übersicht in der Kontenliste: was ist für Absender, Signatur und Header eingerichtet? */
+function SenderSummary({ a, brands }: { a: Account; brands: Brand[] }) {
+  const brand = (a.brand_id ? brands.find(b => b.id === a.brand_id) : undefined) ?? brands.find(b => b.is_default) ?? null;
+  // Firmendaten der Marke springen für leere eigene Angaben ein – fehlt also nur, was beide nicht haben.
+  const missing = missingFields({ ...brandProfile(brand?.vars), ...(a.profile ?? {}) });
+  const sig = (a.signatures ?? []).find(v => v.slot === a.signature_default);
+  const hdr = (a.headers ?? []).find(v => v.slot === a.header_default);
+  return (
+    <dl className="acct-summary">
+      <div className={missing.length ? 'warn' : 'ok'}>
+        <dt>Angaben</dt>
+        <dd>{!missing.length ? 'vollständig' : missing.length === KEY_FIELDS.length ? 'noch keine' : 'fehlt: ' + missing.join(', ')}</dd>
+      </div>
+      <div className={sig ? 'ok' : 'off'}>
+        <dt>Signatur</dt>
+        <dd>{sig ? sig.name : 'keine'}</dd>
+      </div>
+      <div className={hdr ? 'ok' : 'off'}>
+        <dt>Header</dt>
+        <dd>{hdr ? hdr.name : 'keiner'}</dd>
+      </div>
+      <div className={brand ? 'has-brand' : 'off'}>
+        <dt>Marke</dt>
+        <dd>
+          {brand && <span className="brand-dot" style={{ background: brandSwatch(brand) }} />}
+          {brand ? brand.name + (a.brand_id ? '' : ' (Standard)') : 'keine'}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
+interface SenderPreview { html: string; text: string; unresolved: string[] }
+type Starter = { key: string; name: string; html: string; text: string };
 
 /**
- * Eigene Absenderdaten des Postfachs. Sie stecken hinter {{from_…}} in
- * Signatur und Header – getrennt von den Empfänger-Werten ({{name}},
- * {{email}}, {{firma}}). Leere Felder verschwinden in der Mail samt
- * Beschriftung, deshalb hier nichts erfinden.
+ * Alles, was der Empfänger vom Absender sieht, an EINER Stelle und von oben
+ * nach unten: 1. eigene Angaben, 2. Signatur, 3. Header – daneben eine
+ * Beispiel-Mail, die beim Tippen mitläuft (gerendert vom Server über
+ * denselben Weg wie ein echter Entwurf, inkl. Nur-Text-Teil).
  */
-function ProfileSection({ form, meta, onProfile }: {
+function IdentitySection({ accountId, form, meta, templates, set, normalize, brands }: {
+  accountId: number; form: Form; meta: SenderMeta | null; templates: Template[]; brands: Brand[];
+  set: <K extends keyof Form>(k: K, v: Form[K]) => void;
+  /** Vom Editor nur umformatiertes HTML (keine Änderung des Nutzers) – Formular UND Ausgangsstand setzen. */
+  normalize: (kind: 'signatures' | 'headers', slot: number, html: string) => void;
+}) {
+  const [sigSlot, setSigSlot] = useState<number | null>(form.signature_default ?? form.signatures[0]?.slot ?? null);
+  const [hdrSlot, setHdrSlot] = useState<number | null>(form.header_default ?? form.headers[0]?.slot ?? null);
+  const [reply, setReply] = useState(false);
+  const [view, setView] = useState<'mail' | 'text'>('mail');
+  const [device, setDevice] = useState<'desktop' | 'mobile'>('desktop');
+  const [preview, setPreview] = useState<SenderPreview | null>(null);
+
+  const defaultBrand = brands.find(b => b.is_default) ?? null;
+  const chosenBrand = (form.brand_id ? brands.find(b => b.id === form.brand_id) : undefined) ?? defaultBrand;
+  const sig = form.signatures.find(v => v.slot === sigSlot) ?? form.signatures[0] ?? null;
+  const hdr = form.headers.find(v => v.slot === hdrSlot) ?? form.headers[0] ?? null;
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      api<SenderPreview>(`/accounts/${accountId}/sender/preview`, {
+        method: 'POST',
+        body: {
+          account: { name: form.name, from_name: form.from_name, from_email: form.from_email, reply_to: form.reply_to, profile: form.profile, brand_id: form.brand_id },
+          header: hdr ? { html: hdr.html, text: hdr.text } : null,
+          signature: sig ? { html: sig.html, text: sig.text, position: sig.position ?? detectPosition(sig.html) } : null,
+          reply,
+        },
+      }).then(setPreview).catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [accountId, reply, sig?.html, sig?.text, sig?.position, hdr?.html, hdr?.text, form.name, form.from_name, form.from_email, form.reply_to, form.profile, form.brand_id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const sigIsDefault = !!sig && form.signature_default === sig.slot;
+  const hdrIsDefault = !!hdr && form.header_default === hdr.slot;
+  const sigAuto = reply ? form.signature_reply : form.signature_new;
+  const caption = [
+    !hdr ? 'ohne Header'
+      : reply ? 'Antwort: ohne Header (im Entwurf wählbar)'
+        : `Header „${hdr.name}“${hdrIsDefault ? '' : ' – nicht Standard, nur wenn im Entwurf gewählt'}`,
+    !sig ? 'ohne Signatur'
+      : `Signatur „${sig.name}“${!sigIsDefault ? ' – nicht Standard, nur wenn im Entwurf gewählt' : !sigAuto ? (reply ? ' – bei Antworten ausgeschaltet' : ' – bei neuen Mails ausgeschaltet') : ''}`,
+  ].join(' · ');
+
+  return (
+    <div className="identity-layout">
+      <div className="identity-steps">
+        <section className="identity-step">
+          <h3><span className="step-dot">1</span> Deine Angaben</h3>
+          <p className="muted small">
+            Name, Telefon, Anschrift usw. dieses Postfachs. Signatur und Header setzen sie automatisch ein.
+            Leere Felder tauchen in der Mail nicht auf – auch nicht ihre Beschriftung.
+          </p>
+          <div className="brand-pick">
+            <Field label="Marke (Farben & Logo)">
+              <select value={form.brand_id ?? ''} onChange={e => set('brand_id', e.target.value ? Number(e.target.value) : null)}>
+                <option value="">{'Standardmarke' + (defaultBrand ? ` – ${defaultBrand.name}` : ' – keine')}</option>
+                {brands.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </Field>
+            <div className="muted small">
+              {chosenBrand && <span className="brand-dot" style={{ background: brandSwatch(chosenBrand), display: 'inline-block', marginRight: 5 }} />}
+              Header und Signatur nehmen Farben und Logo dieser Marke. Firma, Website usw. aus der Marke springen ein,
+              wenn du sie unten leer lässt. <Link to={ROUTES.manage.brands}>Marken bearbeiten</Link>
+            </div>
+          </div>
+          <ProfileForm form={form} meta={meta} onProfile={v => set('profile', v)} brandFallback={brandProfile(chosenBrand?.vars)} />
+        </section>
+
+        <section className="identity-step">
+          <h3><span className="step-dot">2</span> Signatur</h3>
+          <p className="muted small">
+            Steht unter jeder Mail dieses Postfachs. Du kannst bis zu {MAX_VARIANTS} Signaturen anlegen (z. B. „Kurz“ und
+            „Ausführlich“); die Standard-Signatur kommt automatisch, im Entwurf kannst du eine andere wählen.
+          </p>
+          <div className="sig-switches">
+            <span className="muted small">Automatisch einfügen bei</span>
+            <label className="sig-switch">
+              <input type="checkbox" checked={form.signature_new} onChange={e => set('signature_new', e.target.checked)} />
+              <span>neuen Mails</span>
+            </label>
+            <label className="sig-switch">
+              <input type="checkbox" checked={form.signature_reply} onChange={e => set('signature_reply', e.target.checked)} />
+              <span>Antworten</span>
+            </label>
+          </div>
+          <VariantEditor
+            kind="signature" list={form.signatures} def={form.signature_default} active={sig?.slot ?? null}
+            onActive={setSigSlot} onList={v => set('signatures', v)} onDefault={v => set('signature_default', v)}
+            onNormalize={(slot, html) => normalize('signatures', slot, html)}
+            starters={meta?.signature_starters ?? []} templates={templates.filter(t => t.kind === 'footer')}
+          />
+        </section>
+
+        <section className="identity-step">
+          <h3><span className="step-dot">3</span> Header <span className="muted small">(optional)</span></h3>
+          <p className="muted small">
+            Steht oben über neuen Mails, z. B. Firmenname oder Logo, in voller Breite. Antworten bekommen keinen Header,
+            außer du wählst ihn im Entwurf.
+          </p>
+          <VariantEditor
+            kind="header" list={form.headers} def={form.header_default} active={hdr?.slot ?? null}
+            onActive={setHdrSlot} onList={v => set('headers', v)} onDefault={v => set('header_default', v)}
+            onNormalize={(slot, html) => normalize('headers', slot, html)}
+            starters={meta?.header_starters ?? []} templates={templates.filter(t => t.kind === 'header')}
+          />
+        </section>
+      </div>
+
+      <aside className="identity-preview">
+        <div className="toolbar" style={{ marginBottom: 8 }}>
+          <strong className="grow">So sieht es beim Empfänger aus</strong>
+        </div>
+        <div className="toolbar" style={{ marginBottom: 8, gap: 6 }}>
+          <div className="tabs2" style={{ margin: 0 }}>
+            <button className={!reply ? 'active' : ''} onClick={() => setReply(false)}>Neue Mail</button>
+            <button className={reply ? 'active' : ''} onClick={() => setReply(true)}>Antwort</button>
+          </div>
+          <div className="tabs2" style={{ margin: 0 }}>
+            <button className={view === 'mail' ? 'active' : ''} onClick={() => setView('mail')}>HTML</button>
+            <button className={view === 'text' ? 'active' : ''} onClick={() => setView('text')}>Nur Text</button>
+          </div>
+          {view === 'mail' && (
+            <div className="tabs2" style={{ margin: 0 }}>
+              <button className={device === 'desktop' ? 'active' : ''} title="Desktop-Breite" onClick={() => setDevice('desktop')}>
+                <Icon name="monitor" size={13} />
+              </button>
+              <button className={device === 'mobile' ? 'active' : ''} title="Handy-Breite (375 px)" onClick={() => setDevice('mobile')}>
+                <Icon name="smartphone" size={13} />
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="muted small" style={{ marginBottom: 8 }}>{caption}</div>
+        {view === 'mail' ? (
+          <div className={'preview-frame ' + device}>
+            {/* allow-same-origin ohne allow-scripts: eigenes HTML, Skripte bleiben aus –
+                aber Bilder unter /api (Marken-Logo) bekommen das Login-Cookie (SameSite=Lax). */}
+            <iframe className="preview identity-frame" title="Beispiel-Mail" sandbox="allow-same-origin"
+              srcDoc={preview ? wrapPreviewHtml(preview.html) : ''} />
+          </div>
+        ) : (
+          <pre className="sig-text identity-text">{preview?.text ?? ''}</pre>
+        )}
+        {preview && preview.unresolved.filter(k => !k.startsWith('brand_')).length > 0 && (
+          <div className="acct-probe err" style={{ marginTop: 8 }}>
+            <Icon name="alert" size={13} />
+            <span className="grow">
+              Nicht ausgefüllt: {preview.unresolved.filter(k => !k.startsWith('brand_')).map(k => `{{${k}}}`).join(', ')}.
+              Eigene Angaben bitte über „Eigene Angabe einfügen“ setzen.
+            </span>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+/** Formular der eigenen Angaben (Profil des Postfachs). */
+function ProfileForm({ form, meta, onProfile, brandFallback }: {
   form: Form; meta: SenderMeta | null; onProfile: (v: Record<string, string>) => void;
+  /** Werte der Marke, die für leere Felder einspringen – als Platzhalter gezeigt. */
+  brandFallback: Record<string, string>;
 }) {
   const fields = meta?.fields ?? [];
   const known = new Set(fields.map(f => f.key));
@@ -615,30 +816,28 @@ function ProfileSection({ form, meta, onProfile }: {
   const removeField = (k: string) => { const next = { ...form.profile }; delete next[k]; onProfile(next); };
 
   async function addField() {
-    const key = await promptDialog({
-      title: 'Eigenes Feld',
-      message: 'Der Schlüssel wird zum Platzhalter: z. B. ustid → {{from_ustid}}.',
-      label: 'Schlüssel', placeholder: 'ustid', confirmLabel: 'Hinzufügen',
+    const label = await promptDialog({
+      title: 'Weitere Angabe',
+      message: 'Zum Beispiel „USt-IdNr.“ oder „Handelsregister“. Danach steht sie unter „Eigene Angabe einfügen“ bereit.',
+      label: 'Bezeichnung', placeholder: 'USt-IdNr.', confirmLabel: 'Hinzufügen',
     });
-    const clean = (key || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    const clean = (label || '').trim().toLowerCase()
+      .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss')
+      .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
     if (!clean || !/^[a-z]/.test(clean)) return;
     setField(clean, form.profile[clean] ?? '');
   }
 
   const placeholderFor = (k: string) =>
     k === 'name' ? (form.from_name || form.name || 'Max Muster')
-      : k === 'email' ? (form.from_email || 'info@example.com') : '';
+      : k === 'email' ? (form.from_email || 'info@example.com')
+        : brandFallback[k] ? `${brandFallback[k]} (aus der Marke)` : '';
 
   return (
     <>
-      <div className="muted small" style={{ marginBottom: 10 }}>
-        Deine <strong>eigenen Daten</strong> für dieses Postfach. Signatur und Header setzen sie über
-        Platzhalter wie <code>{'{{from_telefon}}'}</code> ein – nie die Daten des Empfängers. Was du leer lässt,
-        erscheint in der Mail gar nicht (auch nicht die Beschriftung davor).
-      </div>
       <div className="acct-2col">
         {fields.map(f => (
-          <Field key={f.key} label={f.label} hint={f.hint ? `${f.hint} · {{from_${f.key}}}` : `{{from_${f.key}}}`}>
+          <Field key={f.key} label={f.label} hint={f.hint}>
             {f.multiline
               ? <textarea rows={2} value={form.profile[f.key] ?? ''} placeholder={placeholderFor(f.key)}
                   onChange={e => setField(f.key, e.target.value)} />
@@ -647,10 +846,10 @@ function ProfileSection({ form, meta, onProfile }: {
           </Field>
         ))}
         {extra.map(k => (
-          <Field key={k} label={k} hint={`{{from_${k}}}`}>
+          <Field key={k} label={k.replace(/_/g, ' ')}>
             <div className="inline" style={{ gap: 6, flexWrap: 'nowrap' }}>
               <input className="grow" value={form.profile[k] ?? ''} onChange={e => setField(k, e.target.value)} />
-              <button className="btn ghost sm icon-only" title="Feld entfernen" onClick={() => removeField(k)}>
+              <button className="btn ghost sm icon-only" title="Angabe entfernen" onClick={() => removeField(k)}>
                 <Icon name="x" size={12} />
               </button>
             </div>
@@ -658,58 +857,66 @@ function ProfileSection({ form, meta, onProfile }: {
         ))}
       </div>
       <button className="btn ghost sm" style={{ marginTop: 10 }} onClick={addField}>
-        <Icon name="plus" size={13} /> Eigenes Feld
+        <Icon name="plus" size={13} /> Weitere Angabe
       </button>
     </>
   );
 }
 
-/* ------------------------------------------------------- Signatur / Header */
-
-interface SigPreview { html: string; mail_html: string; text: string; text_source?: string; unresolved: string[] }
-
 /**
- * Bis zu drei Varianten (Signatur oder Header) je Postfach, jeweils als HTML
- * und Klartext. Eine ist Standard; im Entwurf lässt sich eine andere oder
- * keine wählen. Vorlagen (Fußzeilen/Header) und eingebaute Startpunkte
- * dienen als Bausteine. Die Vorschau rendert der Server mit den
- * ungespeicherten Formularwerten.
+ * Bis zu drei Signaturen bzw. Header eines Postfachs: Reiter je Fassung, darunter
+ * Name, (bei Signaturen) Position, Standard-Schalter, Editor. Die Nur-Text-Fassung
+ * ist eingeklappt – ohne sie wird der Text aus dem HTML erzeugt.
  */
-function VariantSection({ kind, accountId, form, meta, templates, list, def, onList, onDefault, onNew, onReply }: {
-  kind: 'signature' | 'header'; accountId: number; form: Form; meta: SenderMeta | null; templates: Template[];
-  list: Variant[]; def: number | null;
-  onList: (v: Variant[]) => void; onDefault: (v: number | null) => void;
-  onNew?: (v: boolean) => void; onReply?: (v: boolean) => void;
+function VariantEditor({ kind, list, def, active, onActive, onList, onDefault, onNormalize, starters, templates }: {
+  kind: 'signature' | 'header'; list: Variant[]; def: number | null; active: number | null;
+  onActive: (slot: number | null) => void; onList: (v: Variant[]) => void; onDefault: (v: number | null) => void;
+  onNormalize: (slot: number, html: string) => void;
+  starters: Starter[]; templates: Template[];
 }) {
   const editorRef = useRef<HtmlEditorHandle>(null);
-  const [active, setActive] = useState<number | null>(list[0]?.slot ?? null);
-  const [preview, setPreview] = useState<SigPreview | null>(null);
-  const [view, setView] = useState<'mail' | 'text'>('mail');
-  const [device, setDevice] = useState<'desktop' | 'mobile'>('desktop');
-  const cur = list.find(v => v.slot === active) ?? list[0] ?? null;
+  const cur = list.find(v => v.slot === active) ?? null;
   const what = kind === 'header' ? 'Header' : 'Signatur';
-  const starters = (kind === 'header' ? meta?.header_starters : meta?.signature_starters) ?? [];
-
-  useEffect(() => { if (cur && cur.slot !== active) setActive(cur.slot); }, [cur, active]);
+  // Editoren eingeklappt: die Beispiel-Mail rechts zeigt das Ergebnis, der
+  // Editor ist nur zum Feinschliff da (gestaltete Bausteine sehen darin roh aus).
+  const [showHtml, setShowHtml] = useState(false);
+  const [showText, setShowText] = useState(false);
+  // TinyMCE meldet beim Start das umformatierte HTML – das ist keine Änderung.
+  const openedAt = useRef(0);
+  useEffect(() => { openedAt.current = Date.now(); }, [showHtml, cur?.slot]);
+  const onHtml = (html: string) => {
+    if (!cur) return;
+    if (Date.now() - openedAt.current < 900) onNormalize(cur.slot, html);
+    else patch({ html });
+  };
 
   const patch = (p: Partial<Variant>) => cur && onList(list.map(v => (v.slot === cur.slot ? { ...v, ...p } : v)));
 
-  function add(from?: { name: string; html: string; text: string }) {
+  function add() {
     const slot = nextFreeSlot(list);
-    if (!slot) return toast(`Höchstens ${MAX_VARIANTS} Varianten`, 'err');
-    const v: Variant = { slot, name: from?.name || `Variante ${slot}`, html: from?.html || '', text: from?.text || '' };
+    if (!slot) return toast(`Höchstens ${MAX_VARIANTS}`, 'err');
+    const from = list.length === 0 ? starters[0] : undefined;
+    const v: Variant = {
+      slot, name: from?.name || (kind === 'header' ? `Header ${slot}` : `Signatur ${slot}`),
+      html: from?.html || '', text: from?.text || '',
+      ...(kind === 'signature' ? { position: detectPosition(from?.html) } : {}),
+    };
     onList([...list, v].sort((a, b) => a.slot - b.slot));
-    if (def == null && kind === 'signature') onDefault(slot);
-    setActive(slot);
+    // Die erste wird Standard – sonst erscheint sie in keinem Entwurf.
+    if (def == null && list.length === 0) onDefault(slot);
+    onActive(slot);
   }
 
   async function remove(v: Variant) {
-    const ok = await confirmDialog({ title: `„${v.name}" löschen?`, message: 'Entwürfe, die diese Variante gewählt haben, nehmen dann den Standard.', danger: true });
+    const ok = await confirmDialog({
+      title: `„${v.name}“ löschen?`,
+      message: `Entwürfe, die genau diese ${what} gewählt haben, bekommen dann den Standard.`, danger: true,
+    });
     if (!ok) return;
     const next = list.filter(x => x.slot !== v.slot);
     onList(next);
-    if (def === v.slot) onDefault(kind === 'signature' ? next[0]?.slot ?? null : null);
-    setActive(next[0]?.slot ?? null);
+    if (def === v.slot) onDefault(next[0]?.slot ?? null);
+    onActive(next[0]?.slot ?? null);
   }
 
   function useBlock(value: string) {
@@ -717,162 +924,119 @@ function VariantSection({ kind, accountId, form, meta, templates, list, def, onL
     const [src, id] = value.split(':');
     const b = src === 'starter' ? starters.find(x => x.key === id) : templates.find(t => String(t.id) === id);
     if (!b) return;
-    patch({ html: b.html, text: 'text' in b ? (b as { text: string }).text : cur.text });
+    patch({
+      html: b.html, text: 'text' in b ? b.text : '',
+      ...(kind === 'signature' ? { position: detectPosition(b.html) } : {}),
+    });
   }
-
-  useEffect(() => {
-    if (!cur || (!hasContent(cur.html) && !cur.text.trim())) { setPreview(null); return; }
-    const t = setTimeout(() => {
-      api<SigPreview>(`/accounts/${accountId}/signature/preview`, {
-        method: 'POST',
-        body: {
-          kind, html: cur.html, text: cur.text,
-          account: { name: form.name, from_name: form.from_name, from_email: form.from_email, reply_to: form.reply_to, profile: form.profile },
-        },
-      }).then(setPreview).catch(() => {});
-    }, 350);
-    return () => clearTimeout(t);
-  }, [accountId, kind, cur?.html, cur?.text, form.name, form.from_name, form.from_email, form.reply_to, form.profile]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <>
-      <div className="muted small" style={{ marginBottom: 10 }}>
-        {kind === 'signature'
-          ? <>Die <strong>Standard-Signatur</strong> kommt automatisch unter jede Mail dieses Postfachs – bei Antworten
-            direkt unter deinen Text und über das Zitat. Bis zu {MAX_VARIANTS} Varianten; im Entwurf wählst du eine
-            andere oder keine.</>
-          : <>Ein <strong>Header</strong> steht über dem Text neuer Mails (bei Antworten nur, wenn du ihn im Entwurf
-            ausdrücklich wählst). Ohne Standard bleiben Mails ohne Header.</>}
-        {' '}Eigene Daten kommen aus „Eigene Daten“ (<code>{'{{from_…}}'}</code>); <code>{'{{name}}'}</code> und
-        {' '}<code>{'{{email}}'}</code> wären der Empfänger.
-      </div>
-
-      {kind === 'signature' && onNew && onReply && (
-        <div className="sig-switches">
-          <label className="sig-switch">
-            <input type="checkbox" checked={form.signature_new} onChange={e => onNew(e.target.checked)} />
-            <span>Standard bei neuen Mails</span>
-          </label>
-          <label className="sig-switch">
-            <input type="checkbox" checked={form.signature_reply} onChange={e => onReply(e.target.checked)} />
-            <span>Standard bei Antworten</span>
-          </label>
-        </div>
-      )}
-
       <div className="tabs2" style={{ flexWrap: 'wrap' }}>
         {list.map(v => (
-          <button key={v.slot} className={cur?.slot === v.slot ? 'active' : ''} onClick={() => setActive(v.slot)}>
-            {v.slot}. {v.name}
-            {def === v.slot && <span className="tab-dot" aria-label="Standard" title="Standard" />}
+          <button key={v.slot} className={cur?.slot === v.slot ? 'active' : ''} onClick={() => onActive(v.slot)}>
+            {v.name}
+            {def === v.slot && <span className="badge sent variant-badge">Standard</span>}
           </button>
         ))}
         {list.length < MAX_VARIANTS && (
-          <button onClick={() => add(starters[0] && list.length === 0 ? starters[0] : undefined)}>
-            <Icon name="plus" size={13} /> Variante
-          </button>
+          <button onClick={add}><Icon name="plus" size={13} /> {list.length ? `Weitere ${what}` : `${what} anlegen`}</button>
         )}
       </div>
 
       {!cur ? (
-        <div className="empty" style={{ padding: 22 }}>
-          <Icon name="edit" size={22} />Noch keine {what} – Mails gehen ohne raus.
+        <div className="muted small identity-empty">
+          {kind === 'header' ? 'Kein Header – neue Mails beginnen direkt mit dem Text.' : 'Keine Signatur – Mails enden mit deinem Text.'}
         </div>
       ) : (
-        <div className="sig-layout">
-          <div className="sig-edit">
-            <div className="acct-2col">
-              <Field label="Name der Variante">
-                <input value={cur.name} onChange={e => patch({ name: e.target.value })} />
-              </Field>
-              <Field label="Baustein einsetzen" hint="Ersetzt HTML (und Text, falls vorhanden)">
-                <select value="" onChange={e => useBlock(e.target.value)} style={{ width: '100%' }}>
-                  <option value="">— auswählen —</option>
-                  {starters.length > 0 && <optgroup label="Startpunkte">
-                    {starters.map(b => <option key={b.key} value={'starter:' + b.key}>{b.name}</option>)}
-                  </optgroup>}
-                  {templates.length > 0 && <optgroup label={kind === 'header' ? 'Header-Vorlagen' : 'Fußzeilen-Vorlagen'}>
-                    {templates.map(t => <option key={t.id} value={'tpl:' + t.id}>{t.name}</option>)}
-                  </optgroup>}
-                </select>
-              </Field>
-            </div>
-            <div className="toolbar" style={{ margin: '6px 0' }}>
-              <span className="grow">
-                {def === cur.slot
-                  ? <span className="badge sent">Standard für dieses Postfach</span>
-                  : <button className="btn ghost sm" onClick={() => onDefault(cur.slot)}><Icon name="sparkle" size={13} /> Als Standard</button>}
-              </span>
-              {kind === 'header' && def === cur.slot && (
-                <button className="btn ghost sm" onClick={() => onDefault(null)}>Kein Standard-Header</button>
-              )}
-              <button className="btn danger sm" onClick={() => remove(cur)}><Icon name="trash" size={13} /> Löschen</button>
-            </div>
-            <div className="sig-chips">
-              {SENDER_PLACEHOLDERS.map(p => (
-                <button key={p.key} type="button" className="chip" title={`{{${p.key}}} einfügen`}
-                  onClick={() => editorRef.current?.insert(`{{${p.key}}}`)}>
-                  {p.label}
-                </button>
-              ))}
-            </div>
-            <Suspense fallback={<div className="skel" style={{ height: 220 }} />}>
-              <HtmlEditor key={kind + cur.slot} ref={editorRef} value={cur.html} onChange={v => patch({ html: v })} rows={9}
-                placeholder={kind === 'header' ? 'Firmenname, Logo …' : 'Viele Grüße …'} />
-            </Suspense>
-            <label style={{ marginTop: 10 }}>Klartext-Fassung</label>
-            <textarea rows={5} value={cur.text} spellCheck={false}
-              placeholder="Leer = automatisch aus dem HTML. Für den Nur-Text-Teil der Mail."
-              onChange={e => patch({ text: e.target.value })} />
-            <div className="muted small" style={{ marginTop: 6 }}>
-              Leere Felder ausblenden: <code>{'{{#from_telefon}}Tel. {{from_telefon}}{{/from_telefon}}'}</code> erscheint
-              nur mit Telefonnummer; <code>{'{{^from_firma}}…{{/from_firma}}'}</code> nur ohne Firma.
-            </div>
+        <div className="variant-edit">
+          <div className="acct-2col">
+            <Field label="Name" hint="Nur für dich – zum Auswählen im Entwurf">
+              <input value={cur.name} onChange={e => patch({ name: e.target.value })} />
+            </Field>
+            <Field label="Aus Vorlage übernehmen" hint="Ersetzt den Inhalt unten">
+              <select value="" onChange={e => useBlock(e.target.value)}>
+                <option value="">— Vorlage wählen —</option>
+                {starters.length > 0 && <optgroup label="Einfach">
+                  {starters.map(b => <option key={b.key} value={'starter:' + b.key}>{b.name}</option>)}
+                </optgroup>}
+                {templates.length > 0 && <optgroup label={kind === 'header' ? 'Gestaltete Header' : 'Gestaltete Fußzeilen'}>
+                  {templates.map(t => <option key={t.id} value={'tpl:' + t.id}>{t.name.replace(/^(Footer|Header)\s*·\s*/i, '')}</option>)}
+                </optgroup>}
+              </select>
+            </Field>
           </div>
 
-          <div className="sig-preview">
-            <div className="toolbar" style={{ marginBottom: 8 }}>
-              <strong className="grow small">Vorschau</strong>
-              <div className="tabs2" style={{ margin: 0 }}>
-                <button className={view === 'mail' ? 'active' : ''} onClick={() => setView('mail')}>Mail</button>
-                <button className={view === 'text' ? 'active' : ''} onClick={() => setView('text')}>Text</button>
-              </div>
-              {view === 'mail' && (
-                <div className="tabs2" style={{ margin: 0 }}>
-                  <button className={device === 'desktop' ? 'active' : ''} title="Desktop-Breite" onClick={() => setDevice('desktop')}>
-                    <Icon name="monitor" size={13} />
+          {kind === 'signature' && (
+            <Field label="Position in der Mail">
+              <div className="tabs2" style={{ marginBottom: 0 }}>
+                {(['inline', 'footer'] as Position[]).map(p => (
+                  <button key={p} className={(cur.position ?? detectPosition(cur.html)) === p ? 'active' : ''} onClick={() => patch({ position: p })}>
+                    {POSITION_LABEL[p]}
                   </button>
-                  <button className={device === 'mobile' ? 'active' : ''} title="Mobil-Breite (375 px)" onClick={() => setDevice('mobile')}>
-                    <Icon name="smartphone" size={13} />
-                  </button>
-                </div>
-              )}
-            </div>
-            {!hasContent(cur.html) && !cur.text.trim() ? (
-              <div className="empty" style={{ padding: 22 }}>
-                <Icon name="edit" size={22} />Leer – einen Baustein einsetzen oder schreiben.
+                ))}
               </div>
-            ) : view === 'mail' ? (
-              <div className={'preview-frame ' + device}>
-                <iframe className="preview sig-frame" title={`${what}-Vorschau`} sandbox=""
-                  srcDoc={preview ? wrapPreviewHtml(preview.mail_html) : ''} />
+              <div className="muted small" style={{ marginTop: 4 }}>
+                {(cur.position ?? detectPosition(cur.html)) === 'footer'
+                  ? 'Ganz unten über die volle Breite – für gestaltete Fußzeilen mit Hintergrund. Bei Antworten unter dem Zitat.'
+                  : 'Direkt unter deinem Text wie in jedem Mailprogramm – bei Antworten über dem Zitat.'}
               </div>
-            ) : (
-              <>
-                <pre className="sig-text">{preview?.text ?? ''}</pre>
-                {preview?.text_source && <div className="muted small">Klartext: {preview.text_source}</div>}
-              </>
-            )}
-            {preview && preview.unresolved.length > 0 && (
-              <div className="acct-probe err" style={{ marginTop: 8 }}>
-                <Icon name="alert" size={13} />
-                <span className="grow">
-                  Offen in der Vorschau: {preview.unresolved.map(k => `{{${k}}}`).join(', ')} – kommt aus Marke,
-                  Entwurf oder Empfänger. Eigene Daten gehören in <code>{'{{from_…}}'}</code>.
-                </span>
-              </div>
-            )}
+            </Field>
+          )}
+
+          <div className="variant-actions">
+            <label className="sig-switch">
+              <input type="checkbox" checked={def === cur.slot} onChange={e => onDefault(e.target.checked ? cur.slot : null)} />
+              <span>{kind === 'header' ? 'Standard-Header für neue Mails' : 'Standard-Signatur'}</span>
+            </label>
+            <span className="grow muted small">
+              {def === cur.slot ? 'Kommt automatisch.' : def == null
+                ? (kind === 'header' ? 'Kein Standard: neue Mails haben keinen Header.' : 'Kein Standard: Mails haben keine Signatur.')
+                : 'Nur, wenn du sie im Entwurf auswählst.'}
+            </span>
+            <button className="btn ghost sm" onClick={() => remove(cur)}><Icon name="trash" size={13} /> Löschen</button>
           </div>
+
+          <div className="variant-toggles">
+            <button className="btn ghost sm" onClick={() => setShowHtml(s => !s)} aria-expanded={showHtml}>
+              <Icon name={showHtml ? 'chevronDown' : 'chevronRight'} size={13} /> Gestaltung bearbeiten (HTML)
+            </button>
+          </div>
+          {showHtml && (
+            <>
+              <div className="sig-chips">
+                <span className="muted small">Eigene Angabe einfügen:</span>
+                {SENDER_PLACEHOLDERS.map(p => (
+                  <button key={p.key} type="button" className="chip" title={`Fügt ${p.snippet} ein – bleibt leer, wenn die Angabe fehlt`}
+                    onClick={() => editorRef.current?.insert(p.snippet)}>
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <Suspense fallback={<div className="skel" style={{ height: 200 }} />}>
+                <HtmlEditor key={kind + cur.slot} ref={editorRef} value={cur.html} onChange={onHtml} rows={8}
+                  placeholder={kind === 'header' ? 'Firmenname, Logo …' : 'Viele Grüße …'} />
+              </Suspense>
+              <div className="muted small" style={{ marginTop: 4 }}>
+                Ausdrücke in doppelten geschweiften Klammern sind deine Angaben – sie werden beim Versand ersetzt.
+              </div>
+            </>
+          )}
+
+          <button className="btn ghost sm" style={{ marginTop: 4 }} onClick={() => setShowText(s => !s)} aria-expanded={showText}>
+            <Icon name={showText ? 'chevronDown' : 'chevronRight'} size={13} />
+            Nur-Text-Fassung bearbeiten {cur.text.trim() ? '(eigene)' : '(sonst automatisch)'}
+          </button>
+          {showText && (
+            <>
+              <textarea rows={5} value={cur.text} spellCheck={false} style={{ marginTop: 6 }}
+                placeholder="Leer lassen = wird automatisch aus dem HTML erzeugt."
+                onChange={e => patch({ text: e.target.value })} />
+              <div className="muted small" style={{ marginTop: 4 }}>
+                Für Mailprogramme, die kein HTML anzeigen. Rechts unter „Nur Text“ siehst du das Ergebnis.
+              </div>
+            </>
+          )}
         </div>
       )}
     </>

@@ -17,7 +17,7 @@ import * as db from './db.js';
 import { PIXEL_GIF, PIXEL_PATH, trackingBaseUrl, trackingReachable, opensEnabledGlobally } from './tracking.js';
 import * as auth from './auth.js';
 import { installAuth, requireAdmin } from './auth-http.js';
-import { sendDraft, sendTestMail, renderPreview, verifyAccount, preflightDraft, renderSignaturePreview } from './mailer.js';
+import { sendDraft, sendTestMail, renderPreview, verifyAccount, preflightDraft, renderSignaturePreview, renderSenderPreview } from './mailer.js';
 import { PROFILE_FIELDS, MAX_VARIANTS, SIGNATURE_STARTERS, HEADER_STARTERS } from './sender.js';
 import { fetchContacts } from './carddav.js';
 import { parseVcf, contactsToVcf } from './vcard.js';
@@ -511,8 +511,9 @@ app.post('/api/drafts/:id/apply-brand/:brandId', wrap((req, res) => {
   if (!brand) return res.status(404).json({ error: 'Marke nicht gefunden' });
   const cur = db.getDraft(+req.params.id);
   if (!cur) return res.status(404).json({ error: 'Entwurf nicht gefunden' });
-  let curVars = {}; if (cur.vars) { try { curVars = JSON.parse(cur.vars); } catch { /* ignore */ } }
-  res.json(db.updateDraft(+req.params.id, { vars: { ...curVars, ...db.brandVars(brand) } }));
+  // Marke am Entwurf merken (nicht mehr in vars kopieren) – so gilt sie auch
+  // für Header und Signatur und lässt sich zurück auf „wie das Postfach" stellen.
+  res.json(db.updateDraft(+req.params.id, { brand_id: brand.id }));
 }));
 
 // ---- Assets (Medien-Bibliothek: Logos/Bilder) -----------------------------
@@ -551,9 +552,33 @@ app.post('/api/accounts/:id/signature/preview', wrap((req, res) => {
   const draftAccount = { ...a };
   for (const k of ['name', 'from_name', 'from_email', 'reply_to']) if (typeof form[k] === 'string') draftAccount[k] = form[k];
   if (form.profile && typeof form.profile === 'object') draftAccount.profile = form.profile;
+  if (form.brand_id !== undefined) draftAccount.brand_id = form.brand_id ? +form.brand_id : null;
   const kind = req.body?.kind === 'header' ? 'header' : 'signature';
-  res.json(renderSignaturePreview(draftAccount, { html: String(req.body?.html ?? ''), text: String(req.body?.text ?? '') },
-    { brandId: req.body?.brand_id ? +req.body.brand_id : undefined, kind }));
+  res.json(renderSignaturePreview(draftAccount, {
+    html: String(req.body?.html ?? ''), text: String(req.body?.text ?? ''),
+    position: req.body?.position === 'footer' ? 'footer' : req.body?.position === 'inline' ? 'inline' : undefined,
+  }, { brandId: req.body?.brand_id ? +req.body.brand_id : undefined, kind }));
+}));
+// Ganze Beispiel-Mail mit Header und Signatur (Konten-Seite, live beim
+// Tippen) – derselbe Weg wie Entwurf und Versand. Body: { account?: {…,
+// profile}, header?: {html,text}|null, signature?: {html,text,position}|null,
+// reply?: boolean, brand_id? }. id 0 = neues, noch nicht gespeichertes Konto.
+app.post('/api/accounts/:id/sender/preview', requireAdmin, wrap((req, res) => {
+  const id = +req.params.id;
+  const a = id ? db.getAccount(id) : {};
+  if (!a) return res.status(404).json({ error: 'not found' });
+  const form = req.body?.account || {};
+  const acc = { ...a };
+  for (const k of ['name', 'from_name', 'from_email', 'reply_to']) if (typeof form[k] === 'string') acc[k] = form[k];
+  if (form.profile && typeof form.profile === 'object') acc.profile = form.profile;
+  if (form.brand_id !== undefined) acc.brand_id = form.brand_id ? +form.brand_id : null;
+  const block = b => (b && typeof b === 'object'
+    ? { html: String(b.html ?? ''), text: String(b.text ?? ''), position: b.position === 'footer' ? 'footer' : b.position === 'inline' ? 'inline' : undefined }
+    : null);
+  res.json(renderSenderPreview(acc, {
+    header: block(req.body?.header), signature: block(req.body?.signature), reply: !!req.body?.reply,
+    brandId: req.body?.brand_id ? +req.body.brand_id : undefined,
+  }));
 }));
 // Absenderdaten-Felder und Startbausteine für Signatur/Header (Konten-Seite).
 app.get('/api/sender/meta', wrap((req, res) => res.json({

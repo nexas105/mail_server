@@ -129,7 +129,7 @@ export const quoteBlock = quoteHtml;
  */
 export function createReplyDraft(messageId, {
   html = null, text = null, subject = null, quote = true, replyAll = false, cc: extraCc = [],
-  signature_mode, signature_html, signature_variant, header_mode, header_variant,
+  signature_mode, signature_html, signature_variant, header_mode, header_variant, brand_id,
 } = {}) {
   const message = getMessage(messageId);
   if (!message) throw new Error('Nachricht nicht gefunden');
@@ -177,6 +177,7 @@ export function createReplyDraft(messageId, {
     ...(signature_variant !== undefined ? { signature_variant } : {}),
     ...(header_mode !== undefined ? { header_mode } : {}),
     ...(header_variant !== undefined ? { header_variant } : {}),
+    ...(brand_id !== undefined ? { brand_id } : {}),
     reply_message_id: message.id,
     in_reply_to: parentId,
     refs: chain.length ? chain.join(' ') : null,

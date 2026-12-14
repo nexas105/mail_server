@@ -9,11 +9,12 @@
 // NULL) gilt der Standard des Postfachs. Die Absenderdaten ({{from_…}})
 // kommen aus sender.js.
 //
-// Platz: Header oben, Signatur direkt unter dem eigenen Text, bei Antworten
-// also VOR dem Zitat. Nur von sender.js abhängig, damit
+// Platz: Header oben; die Signatur direkt unter dem eigenen Text (bei
+// Antworten also VOR dem Zitat) oder – als Layout-Baustein – als Fußzeile in
+// voller Breite ganz unten (siehe composeMail). Nur von sender.js abhängig, damit
 // frontend/src/lib/signature.ts sie 1:1 spiegeln kann (Live-Vorschau).
 
-import { fillSender, normalizeVariants } from './sender.js';
+import { fillSender, normalizeVariants, detectPosition } from './sender.js';
 
 /** Hülle um die Signatur – Mailprogramme und wir selbst erkennen sie daran. */
 export const SIGNATURE_CLASS = 'relay-signature';
@@ -65,9 +66,9 @@ export function defaultVariant(account, kind) {
   return variantBySlot(account, kind, kind === 'header' ? account?.header_default : account?.signature_default);
 }
 
-const NONE = { html: '', text: '', source: null, variant: null };
+const NONE = { html: '', text: '', source: null, variant: null, position: 'inline' };
 const fromVariant = (v, source) => (v && (hasContent(v.html) || v.text.trim())
-  ? { html: v.html, text: v.text, source, variant: v.slot, name: v.name }
+  ? { html: v.html, text: v.text, source, variant: v.slot, name: v.name, position: v.position || detectPosition(v.html) }
   : NONE);
 
 /**
@@ -78,14 +79,14 @@ const fromVariant = (v, source) => (v && (hasContent(v.html) || v.text.trim())
  *   variant  Variante signature_variant des Postfachs
  *   auto     Standard-Variante des Postfachs (sofern für neue Mails bzw.
  *            Antworten eingeschaltet)
- * @returns {{ html: string, text: string, source: 'account'|'variant'|'custom'|null, variant: number|null }}
+ * @returns {{ html: string, text: string, source: 'account'|'variant'|'custom'|null, variant: number|null, position: 'inline'|'footer' }}
  */
 export function resolveSignature(draft, account) {
   const mode = draft?.signature_mode || 'auto';
   if (mode === 'none') return NONE;
   if (mode === 'custom') {
     return hasContent(draft.signature_html)
-      ? { html: draft.signature_html, text: '', source: 'custom', variant: null }
+      ? { html: draft.signature_html, text: '', source: 'custom', variant: null, position: detectPosition(draft.signature_html) }
       : NONE;
   }
   if (!account) return NONE;
@@ -111,14 +112,14 @@ export function resolveHeader(draft, account) {
   const mode = draft?.header_mode || 'auto';
   if (mode === 'none') return NONE;
   if (mode === 'custom') {
-    return hasContent(draft.header_html) ? { html: draft.header_html, text: '', source: 'custom', variant: null } : NONE;
+    return hasContent(draft.header_html) ? { ...NONE, html: draft.header_html, source: 'custom' } : NONE;
   }
   if (mode === 'variant') {
     const v = variantBySlot(account, 'header', draft.header_variant);
     if (v) return fromVariant(v, 'variant');
   }
   if (mode === 'auto' && hasContent(draft?.header_html)) {
-    return { html: draft.header_html, text: '', source: 'custom', variant: null };
+    return { ...NONE, html: draft.header_html, source: 'custom' };
   }
   if (!account || draft?.reply_message_id || draft?.in_reply_to) return NONE;
   return fromVariant(defaultVariant(account, 'header'), 'account');
@@ -153,4 +154,33 @@ export function insertSignature(body, signatureHtml) {
   const m = html.match(QUOTE_START_RE);
   if (m && m.index != null) return html.slice(0, m.index) + block + '\n' + html.slice(m.index);
   return html + (html ? '\n' : '') + block;
+}
+
+/**
+ * Das Mail-Gerüst – EINE Stelle für Vorschau, Test und Versand (das Frontend
+ * spiegelt sie in lib/signature.ts):
+ *
+ *   Header                         volle Breite, oben
+ *   Text
+ *     Signatur (position inline)   in div.relay-signature direkt unter dem Text
+ *   Zitat (Antworten)
+ *   Signatur (position footer)     volle Breite, ganz unten – der alte Fußzeilen-Platz
+ *   alte Fußzeile                  nur, wenn KEINE Signatur gilt
+ *
+ * Die alte Fußzeile (footer_template_id/footer_html an Entwürfen von vor den
+ * Postfach-Signaturen) ist meist genau der Baustein, aus dem die Signatur
+ * migriert wurde. Beides zusammen stünde doppelt in der Mail – deshalb gilt
+ * die Signatur und die Fußzeile entfällt.
+ * @returns {string} HTML, Absender-Platzhalter noch roh
+ */
+export function composeMail({ header = '', body = '', signature = NONE, quote = '', legacyFooter = '' }) {
+  const sig = signature?.html || '';
+  const atFooter = sig && signature.position === 'footer';
+  const parts = [
+    header,
+    insertSignature(body, atFooter ? '' : sig) + (quote ? '\n' + quote : ''),
+    atFooter ? sig : '',
+    sig ? '' : legacyFooter,
+  ];
+  return parts.filter(Boolean).join('\n');
 }

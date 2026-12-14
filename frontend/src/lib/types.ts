@@ -30,6 +30,7 @@ export interface Account {
   signature_new?: 0 | 1 | null;     // Standard-Signatur bei neuen Mails
   signature_reply?: 0 | 1 | null;   // Standard-Signatur bei Antworten
   has_signature?: boolean;
+  brand_id?: number | null;      // Marke des Postfachs (Farben, Logo, Firmendaten)
   created_at: string;
   has_password?: boolean;
 }
@@ -40,6 +41,8 @@ export interface Variant {
   name: string;
   html: string;
   text: string;          // Klartext-Fassung; leer = aus dem HTML erzeugt
+  /** Nur Signatur: 'inline' = unter dem Text, 'footer' = Fußzeile in voller Breite (ganz unten). */
+  position?: 'inline' | 'footer';
 }
 
 /** Antwort von /api/sender/meta. */
@@ -133,6 +136,7 @@ export interface Draft {
   // 'variant' = header_variant, 'custom' = header_html.
   header_mode?: 'auto' | 'none' | 'custom' | 'variant' | null;
   header_variant?: number | null;
+  brand_id?: number | null;        // null = wie das Postfach, 0 = keine Marke, n = diese Marke
   // Antworten: Zitat der Originalmail, getrennt vom bearbeitbaren Text.
   quote_html?: string | null;
   quote_text?: string | null;

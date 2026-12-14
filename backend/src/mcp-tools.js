@@ -174,13 +174,7 @@ function bausteine(draft) {
   const t = id => { const x = id ? db.getTemplate(id) : null; return x ? { id: x.id, name: x.name } : null; };
   let vars = {};
   try { vars = draft.vars ? (typeof draft.vars === 'string' ? JSON.parse(draft.vars) : draft.vars) : {}; } catch { /* egal */ }
-  // Eine Marke gilt als gesetzt, wenn ihre eigenen Werte (außer von vars
-  // überschriebenen Texten) im Entwurf stehen – Farbe muss in jedem Fall passen.
-  const brand = db.listBrands().find(b => {
-    const bv = b.vars || {};
-    if (!bv.brand_color || bv.brand_color !== vars.brand_color) return false;
-    return Object.entries(bv).filter(([k]) => k.startsWith('brand_')).every(([k, v]) => vars[k] === v);
-  }) || null;
+  const brand = db.resolveDraftBrand(draft);
   const sig = db.draftSignature(draft);
   const head = db.draftHeader(draft);
   const label = (x, what) => (!x.source ? 'ohne'
@@ -188,27 +182,26 @@ function bausteine(draft) {
       : `Variante ${x.variant}${x.name ? ` „${x.name}"` : ''} vom Postfach${x.source === 'account' ? ' (Standard)' : ''}`);
   return {
     header: label(head, 'Header'),
-    signature: label(sig, 'Signatur'),
-    ...(draft.footer_html || draft.footer_template_id ? { footer: t(draft.footer_template_id) || 'eigene Fußzeile (alt)' } : {}),
-    brand: brand ? { id: brand.id, name: brand.name } : (vars.brand_color ? { name: '(eigene Farben)' } : null),
+    signature: label(sig, 'Signatur') + (sig.source ? (sig.position === 'footer' ? ' · als Fußzeile in voller Breite' : ' · unter dem Text') : ''),
+    ...(draft.footer_html || draft.footer_template_id
+      ? { footer: sig.source ? 'alte Fußzeile – entfällt, weil eine Signatur gilt' : (t(draft.footer_template_id) || 'eigene Fußzeile (alt)') }
+      : {}),
+    brand: brand
+      ? { id: brand.id, name: brand.name, quelle: draft.brand_id ? 'am Entwurf gewählt' : 'vom Postfach' }
+      : (vars.brand_color ? { name: '(eigene Farben)' } : 'keine'),
     hinweis: 'html enthält nur den Inhalt – Header, Signatur (mit den Absenderdaten des Postfachs) und Marke setzt der Server drumherum. Nicht selbst ins HTML schreiben.',
   };
 }
 
 /**
- * Marken-Variablen unter die eigenen legen: brand_id gewählt → diese Marke,
- * brand_id null → keine, weggelassen → Standardmarke. Eigene vars gewinnen.
+ * Marke am Entwurf (MCP): Zahl = diese Marke, null = keine Marke (0),
+ * weggelassen = die Marke des Postfachs (Konten → Marke, sonst Standardmarke).
  */
-function withBrandVars(vars, brandId) {
-  let brand = null;
-  if (brandId === null) brand = null;
-  else if (brandId !== undefined) {
-    brand = db.getBrand(brandId);
-    if (!brand) throw new Error(`Marke ${brandId} nicht gefunden – list_brands aufrufen`);
-  } else brand = db.getDefaultBrand();
-  // Immer ein Objekt zurückgeben: bei null/undefined würde db.createDraft selbst
-  // die Standardmarke einsetzen – und brand_id=null („keine Marke") wäre wirkungslos.
-  return { ...db.brandVars(brand), ...(vars || {}) };
+function brandField(brandId) {
+  if (brandId === undefined) return {};
+  if (brandId === null) return { brand_id: 0 };
+  if (!db.getBrand(brandId)) throw new Error(`Marke ${brandId} nicht gefunden – list_brands aufrufen`);
+  return { brand_id: brandId };
 }
 
 const variantNo = z.number().int().min(1).max(3).nullable().optional();
@@ -244,7 +237,7 @@ const headerFooterShape = {
   footer_template_id: z.number().int().nullable().optional()
     .describe('Veraltet – Absenderdaten gehören in die Signatur des Postfachs. Vorlage (kind=footer) als zusätzliche Fußzeile'),
   brand_id: z.number().int().nullable().optional()
-    .describe('Marke (Farben, Logo) aus list_brands. Weglassen = Standardmarke, null = keine'),
+    .describe('Marke (Farben, Logo, Firmendaten) aus list_brands. Weglassen = Marke des Postfachs, null = keine'),
   ...signatureShape,
 };
 
@@ -349,7 +342,7 @@ const SIGNATURE_HINT = 'Absender-Platzhalter (Werte aus set_sender_profile): {{f
 const variantSummary = (a, kind) => {
   const list = kind === 'header' ? a.headers : a.signatures;
   const def = kind === 'header' ? a.header_default : a.signature_default;
-  return list.map(v => ({ variant: v.slot, name: v.name, default: v.slot === def, html: v.html, text: v.text }));
+  return list.map(v => ({ variant: v.slot, name: v.name, default: v.slot === def, ...(kind === 'header' ? {} : { position: v.position }), html: v.html, text: v.text }));
 };
 
 tool(
@@ -358,7 +351,7 @@ tool(
   + 'Signatur und Header hängt der Server an jeden Entwurf dieses Postfachs – nicht selbst ins HTML schreiben.',
   {
     account_id: z.number().int().describe('id aus list_smtp_accounts'),
-    brand_id: z.number().int().optional().describe('Vorschau mit dieser Marke (sonst Standardmarke)'),
+    brand_id: z.number().int().optional().describe('Vorschau mit dieser Marke (sonst die Marke des Postfachs)'),
   },
   async ({ account_id, brand_id }) => {
     const raw = db.getAccount(account_id);
@@ -387,7 +380,7 @@ tool(
     variant: z.number().int().min(1).max(3).optional().describe('Gespeicherte Variante (sonst Standard)'),
     html: z.string().optional().describe('HTML zum Ausprobieren'),
     text: z.string().optional().describe('Klartext-Fassung zum Ausprobieren'),
-    brand_id: z.number().int().optional().describe('Vorschau mit dieser Marke (sonst Standardmarke)'),
+    brand_id: z.number().int().optional().describe('Vorschau mit dieser Marke (sonst die Marke des Postfachs)'),
   },
   async ({ account_id, kind, variant, html, text, brand_id }) => {
     const raw = db.getAccount(account_id);
@@ -443,15 +436,17 @@ tool(
     name: z.string().optional().describe('Name der Variante, z.B. "Kurz", "Geschäftlich"'),
     html: z.string().optional().describe('HTML (kurz halten, Inline-Styles)'),
     text: z.string().optional().describe('Klartext-Fassung für den Nur-Text-Teil der Mail (leer = aus HTML erzeugen)'),
+    position: z.enum(['inline', 'footer']).optional().describe('Nur Signatur: "inline" = direkt unter dem Text (bei Antworten über dem Zitat), '
+      + '"footer" = als Fußzeile in voller Breite ganz unten (für Layout-Bausteine mit 100%-Tabelle). Ohne Angabe am HTML erkannt.'),
     make_default: z.boolean().optional().describe('Diese Variante zum Standard machen'),
     remove: z.boolean().optional().describe('Variante löschen'),
     on_new: z.boolean().optional().describe('Standard-Signatur bei neuen Mails anhängen (Standard true)'),
     on_reply: z.boolean().optional().describe('Standard-Signatur bei Antworten anhängen (Standard true)'),
   },
-  async ({ account_id, kind, variant, name, html, text, make_default, remove, on_new, on_reply }) => {
+  async ({ account_id, kind, variant, name, html, text, position, make_default, remove, on_new, on_reply }) => {
     const cur = db.getAccountPublic(account_id);
     if (!cur) throw new Error('Account nicht gefunden');
-    if ([variant, name, html, text, make_default, remove, on_new, on_reply].every(v => v === undefined)) {
+    if ([variant, name, html, text, position, make_default, remove, on_new, on_reply].every(v => v === undefined)) {
       throw new Error('Nichts zu ändern – html, text, name, make_default, remove, on_new oder on_reply angeben');
     }
     const listKey = kind === 'header' ? 'headers' : 'signatures';
@@ -460,7 +455,7 @@ tool(
     const slot = variant ?? cur[defKey] ?? 1;
     const patch = {};
     let existing = list.find(v => v.slot === slot);
-    const touched = name !== undefined || html !== undefined || text !== undefined;
+    const touched = name !== undefined || html !== undefined || text !== undefined || position !== undefined;
     if (remove || (existing && touched && (html ?? existing.html) === '' && (text ?? existing.text) === '')) {
       list = list.filter(v => v.slot !== slot);
     } else if (touched) {
@@ -472,12 +467,16 @@ tool(
       if (name !== undefined) existing.name = name;
       if (html !== undefined) existing.html = html;
       if (text !== undefined) existing.text = text;
+      // Neues HTML ohne ausdrückliche Position: neu erkennen lassen.
+      if (position !== undefined) existing.position = position;
+      else if (html !== undefined) delete existing.position;
     }
     patch[listKey] = list;
     let def = cur[defKey];
     if (make_default) def = slot;
     if (def != null && !list.some(v => v.slot === def)) def = list[0]?.slot ?? null;
-    if (def == null && list.length && kind === 'signature') def = list[0].slot;
+    // Erste Variante wird Standard (auch beim Header – sonst erscheint er nirgends).
+    if (def == null && list.length && (kind === 'signature' || !cur[listKey].length)) def = list[0].slot;
     patch[defKey] = def;
     if (on_new !== undefined) patch.signature_new = on_new;
     if (on_reply !== undefined) patch.signature_reply = on_reply;
@@ -516,7 +515,7 @@ tool(
   async ({ attachments = [], brand_id, vars, signature, signature_html, signature_variant, header_variant, ...a }) => {
     const d = db.createDraft({
       ...a, ...signatureFields({ signature, signature_html, signature_variant, header_variant }),
-      vars: withBrandVars(vars, brand_id),
+      vars: vars ?? null, ...brandField(brand_id),
     });
     const files = attachAll(d.id, attachments);
     return ok({
@@ -542,7 +541,7 @@ tool(
     reply_to: z.string().optional().describe('Reply-To-Adresse; leerer String = Account-Standard'),
     header_template_id: z.number().int().nullable().optional().describe('Veraltet – besser header_variant. Vorlage als eigener Header; null = ohne Header'),
     footer_template_id: z.number().int().nullable().optional().describe('Veraltet. Zusätzliche Fußzeile aus Vorlage; null = alte Fußzeile entfernen'),
-    brand_id: z.number().int().nullable().optional().describe('Marke wechseln; null = Marken-Farben entfernen'),
+    brand_id: z.number().int().nullable().optional().describe('Marke wechseln (Farben, Logo, Firmendaten für Header/Signatur); null = keine Marke'),
     vars: z.record(z.string()).optional().describe('Entwurfs-Variablen (werden mit den bestehenden gemischt)'),
     track_opens: z.boolean().nullable().optional()
       .describe('Öffnungen dieser Mail messen; null = globale Einstellung übernehmen'),
@@ -554,18 +553,13 @@ tool(
     Object.assign(patch, signatureFields({ signature, signature_html, signature_variant, header_variant }));
     // footer_template_id: null entfernt auch eine alte, eingebettete Fußzeile.
     if (patch.footer_template_id === null) patch.footer_html = null;
-    if (brand_id !== undefined || vars !== undefined) {
+    if (vars !== undefined) {
       let curVars = {};
       try { curVars = cur.vars ? JSON.parse(cur.vars) : {}; } catch { /* egal */ }
-      if (brand_id !== undefined) {
-        // Alte Markenwerte raus, neue rein – eigene (Nicht-Marken-)Variablen bleiben.
-        const old = db.listBrands().flatMap(b => Object.keys(db.brandVars(b)));
-        const own = Object.fromEntries(Object.entries(curVars).filter(([k]) => !old.includes(k) && !k.startsWith('brand_')));
-        patch.vars = withBrandVars({ ...own, ...(vars || {}) }, brand_id);
-      } else {
-        patch.vars = { ...curVars, ...vars };
-      }
+      patch.vars = { ...curVars, ...vars };
     }
+    // Marke zuletzt (räumt alte, in vars kopierte Markenwerte ab).
+    Object.assign(patch, brandField(brand_id));
     const d = db.updateDraft(id, patch);
     return ok({ id: d.id, status: d.status, bausteine: bausteine(d), open_in_ui: draftLink(d.id) });
   },
@@ -757,15 +751,15 @@ tool(
 );
 tool(
   'apply_brand_to_draft',
-  'Wendet eine Marke auf einen Entwurf an (setzt/mischt die Marken-Variablen in draft.vars). So werden Farbe/Kontext der Vorlage umgeschaltet.',
+  'Setzt die Marke eines Entwurfs (Farben, Logo, Firmendaten – auch für Header und Signatur). Gleich wie update_draft mit brand_id.',
   { draft_id: z.number().int(), brand_id: z.number().int() },
   async ({ draft_id, brand_id }) => {
     const brand = db.getBrand(brand_id);
     if (!brand) throw new Error('Marke nicht gefunden');
     const cur = db.getDraft(draft_id);
     if (!cur) throw new Error('Entwurf nicht gefunden');
-    let curVars = {}; if (cur.vars) { try { curVars = JSON.parse(cur.vars); } catch { /* ignore */ } }
-    return ok(db.updateDraft(draft_id, { vars: { ...curVars, ...db.brandVars(brand) } }));
+    const d = db.updateDraft(draft_id, { brand_id });
+    return ok({ id: d.id, bausteine: bausteine(d), open_in_ui: draftLink(d.id) });
   },
 );
 
@@ -844,7 +838,7 @@ tool(
     Object.assign(a, signatureFields({ signature, signature_html, signature_variant, header_variant }));
     const t = db.getTemplate(template_id);
     if (!t) throw new Error('Vorlage nicht gefunden');
-    const d = db.createDraft({ ...a, subject: t.subject, html: t.html, vars: withBrandVars(vars, brand_id) });
+    const d = db.createDraft({ ...a, subject: t.subject, html: t.html, vars: vars ?? null, ...brandField(brand_id) });
     const files = attachAll(d.id, attachments);
     return ok({ id: d.id, from_template: t.name, bausteine: bausteine(d), attachments: files, open_in_ui: draftLink(d.id) });
   },
@@ -875,8 +869,7 @@ const accountShape = {
   from_name: z.string().optional(),
   from_email: z.string().email(),
   reply_to: z.string().email().optional(),
-  default_header_template_id: z.number().int().optional().describe('Standard-Header-Vorlage für neue Entwürfe dieses Absenders'),
-  default_footer_template_id: z.number().int().optional().describe('Standard-Footer-Vorlage für neue Entwürfe dieses Absenders'),
+  brand_id: z.number().int().optional().describe('Marke des Postfachs (list_brands) – Farben/Logo für Header und Signatur'),
   signature_html: z.string().optional().describe('Feste Signatur dieses Postfachs (HTML), siehe set_signature'),
 };
 
@@ -905,8 +898,10 @@ tool(
     password: z.string().optional().describe('Neues Passwort (verschlüsselt gespeichert). Pflicht, wenn host/port/secure geändert werden'),
     from_name: z.string().optional(),
     from_email: z.string().email().optional(), reply_to: z.string().optional(),
-    default_header_template_id: z.number().int().nullable().optional(),
-    default_footer_template_id: z.number().int().nullable().optional(),
+    default_header_template_id: z.number().int().nullable().optional().describe('Veraltet, ohne Wirkung – Header über set_signature'),
+    default_footer_template_id: z.number().int().nullable().optional().describe('Veraltet, ohne Wirkung – Signatur über set_signature'),
+    brand_id: z.number().int().nullable().optional()
+      .describe('Marke des Postfachs (list_brands): Farben/Logo für Header und Signatur, Firmendaten als Rückfall für leere eigene Angaben; null = Standardmarke'),
   },
   async ({ id, ...patch }) => {
     const a = db.updateAccount(id, patch);
@@ -2146,13 +2141,16 @@ tool(
     cc: z.array(z.string()).optional().describe('Zusätzliche Cc-Adressen'),
     send: z.boolean().optional().default(false)
       .describe('Sofort senden statt nur einen Entwurf anzulegen – nur auf ausdrücklichen Wunsch'),
+    brand_id: z.number().int().nullable().optional()
+      .describe('Marke (list_brands). Weglassen = Marke des Postfachs, null = keine'),
     ...signatureShape,
   },
-  async ({ message_id, html, text, subject, quote, reply_all, cc, send, signature, signature_html, signature_variant, header_variant }) => {
+  async ({ message_id, html, text, subject, quote, reply_all, cc, send, signature, signature_html, signature_variant, header_variant, brand_id }) => {
     const { draft, message, to, cc: ccList, threaded } = createReplyDraft(message_id, {
       html: html ?? null, text: text ?? null, subject: subject ?? null,
       quote, replyAll: reply_all, cc: cc || [],
       ...signatureFields({ signature, signature_html, signature_variant, header_variant }),
+      ...brandField(brand_id),
     });
     const base = {
       draft_id: draft.id,
